@@ -1,0 +1,17 @@
+{
+  "ingredient": "Spice mix",
+  "lot": "S17",
+  "consumed_grams": 1000,
+  "runs": [
+    {"id": "R1", "lot": "F101", "shift": "Morning", "capacity": 2500, "min_grams": 1000, "max_grams": 1000},
+    {"id": "R2", "lot": "F102", "shift": "Morning", "capacity": 2500, "used": false},
+    {"id": "R3", "lot": "F103", "shift": "Afternoon", "capacity": 2500, "min_grams": 1000, "max_grams": 1000},
+    {"id": "R4", "lot": "F104", "shift": "Afternoon", "capacity": 2500, "used": false}
+  ],
+  "shipments": [
+    {"id": "D1", "destination": "Kochi", "packets": 2500, "candidates": ["R1", "R2"]},
+    {"id": "D2", "destination": "Chennai", "packets": 2500, "candidates": ["R1", "R2"]},
+    {"id": "D3", "destination": "Bengaluru", "packets": 2500, "candidates": ["R3", "R4"]},
+    {"id": "D4", "destination": "Hyderabad", "packets": 2500, "candidates": ["R3", "R4"]}
+  ]
+}

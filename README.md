@@ -1,6 +1,6 @@
 # RecallLens
 
-**Openverse hackathon · Browser prototype**
+**Openverse hackathon · Local investigation app**
 
 Which missing factory record should a food safety officer retrieve first?
 
@@ -8,11 +8,22 @@ RecallLens is a web app for investigators tracing a suspect ingredient lot throu
 
 ## Run locally
 
-Open `index.html` in a browser. The demo runs locally with no installation. Cases live in memory. Reloading the page or starting another case clears the current investigation.
+With Python 3.10 or newer, run the following commands in the project folder.
+
+```sh
+python -m pip install -r requirements.txt
+python server.py
+```
+
+Open [RecallLens](http://127.0.0.1:5000/). The server saves cases and evidence in `instance/recall.sqlite3`. Refreshing the tab restores the current investigation. The server is designed for local demo use.
+
+Opening `index.html` directly also runs the original offline demo with in-memory cases.
 
 Choose **New case** to enter a known number of affected runs and up to 16 production runs. Use one line per dispatch in the format `R1, Morning, F101, Kochi, 2500`. Repeat the run ID for split shipments. Use consistent IDs and shift names, with one finished lot per run.
 
-The solver enumerates every combination of the specified number of runs. It assumes a complete dispatch list and complete, readable records. The mixer log identifies all affected runs. The shift log identifies all shifts in which the ingredient was used. The CSV contains the in-scope dispatches and their exposure status. Recipient contacts and addresses require additional data.
+The dashboard currently accepts known run counts and fixed dispatch origins. The [backend API](docs/backend.md) also supports unknown origins, ingredient quantity bounds, unreadable documents, and a two-record retrieval plan.
+
+Run the checks with `python -m unittest discover -s tests -v`.
 
 ## The first investigation
 

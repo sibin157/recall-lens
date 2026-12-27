@@ -13,6 +13,82 @@ let evidence = []
 let result
 let comparison = 0
 let activeRecord
+const offline = location.protocol === "file:"
+let storedCase
+let pending = false
+
+function caseDefinition(input) {
+  return {
+    ingredient: input.ingredient, lot: input.lot, affected_count: input.count,
+    runs: input.runs.map(({ id, shift, lot }) => ({ id, shift, lot })),
+    shipments: input.runs.flatMap(run => run.dispatches.map((dispatch, index) => ({
+      id: run.id + "-" + (index + 1), candidates: [run.id],
+      destination: dispatch.city, packets: dispatch.packets
+    })))
+  }
+}
+
+function restoreCase(data) {
+  const runs = data.runs.map(run => {
+    const dispatches = data.shipments.filter(s => s.candidates[0] === run.id)
+      .map(s => ({ city: s.destination, packets: s.packets }))
+    return { ...run, dispatches, packets: dispatches.reduce((sum, d) => sum + d.packets, 0) }
+  })
+  return { ingredient: data.ingredient, lot: data.lot, count: data.affected_count, runs }
+}
+
+function fromServer(data) {
+  const runs = new Map(current.runs.map(run => [run.id, run]))
+  const appearances = new Map()
+  for (const shipment of data.distribution) {
+    const run = runs.get(shipment.possible_origins[0])
+    appearances.set(run, shipment.exposure === "confirmed" ? data.history_count : 1)
+  }
+  return {
+    total: data.packets_in_scope, count: data.history_count, appearances,
+    scope: current.runs.filter(run => appearances.has(run)),
+    histories: data.histories.map(history => ({
+      runs: Object.keys(history.affected_runs).map(id => runs.get(id))
+    })),
+    ranking: data.ranking.map(row => ({
+      type: row.record, reduction: row.guaranteed_reduction,
+      worst: row.worst_packets, outcomes: row.outcomes
+    }))
+  }
+}
+
+async function requestCase(url, body) {
+  const response = await fetch(url, body ? {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+  } : {})
+  const data = await response.json()
+  if (!response.ok) throw new Error(data.details?.[0]?.msg || data.error)
+  return data
+}
+
+function acceptCase(data, input) {
+  current = input
+  storedCase = data
+  sessionStorage.setItem("recallCase", JSON.stringify({ id: data.id, demo: current === demo }))
+  evidence = data.evidence.map(entry => ({ type: entry.record, values: entry.values }))
+  render()
+}
+
+async function runAction(action, errorId = "service-error") {
+  if (pending) return
+  pending = true
+  const errorBox = byId(errorId)
+  errorBox.textContent = ""
+  errorBox.hidden = true
+  try {
+    await action()
+  } catch (error) {
+    errorBox.hidden = false
+    errorBox.textContent = error.message
+  } finally {
+    pending = false
+  }
+}
 
 function element(tag, text, className) {
   const node = document.createElement(tag)
@@ -37,15 +113,16 @@ function showLog(open) {
 function distribution() {
   return result.scope.flatMap(run => run.dispatches.map(dispatch => [
     run.id, run.lot, dispatch.city, dispatch.packets,
-    result.appearances.get(run) === result.histories.length ? "Confirmed" : "Possible"
+    result.appearances.get(run) === result.count ? "Confirmed" : "Possible"
   ]))
 }
 
 function render() {
-  result = solve(current.runs, current.count, evidence)
+  result = offline ? solve(current.runs, current.count, evidence) : fromServer(storedCase.result)
+  if (offline) result.count = result.histories.length
   comparison = 0
   const rows = distribution()
-  const resolved = result.histories.length === 1
+  const resolved = result.count === 1
   byId("case-label").textContent = current === demo ? "Demo case   /   Openverse" : "Custom case"
   byId("title").textContent = current.ingredient + " · Lot " + current.lot
   byId("summary").textContent = current.count + " of " + current.runs.length + " production runs used this ingredient lot."
@@ -55,7 +132,7 @@ function render() {
   byId("status").classList.toggle("resolved", resolved)
   byId("packets").textContent = number(result.total)
   byId("shipments").textContent = number(rows.length)
-  byId("histories").textContent = number(result.histories.length)
+  byId("histories").textContent = number(result.count)
   byId("rows").replaceChildren(...rows.map(row => {
     const tr = element("tr")
     row.forEach((value, index) => {
@@ -78,7 +155,7 @@ function renderRanking() {
   const container = byId("ranking")
   container.replaceChildren()
   byId("missing").textContent = result.ranking.length
-  if (result.histories.length === 1) {
+  if (result.count === 1) {
     container.append(element("p", "The evidence identifies the affected runs. Review the distribution list before sharing it.", "message"))
     return
   }
@@ -106,9 +183,9 @@ function renderPaths() {
   const paths = byId("paths")
   paths.replaceChildren()
   byId("route-title").textContent = histories.length === 1 ? "Identified route" : "Competing histories"
-  byId("next").hidden = histories.length < 3
-  const shown = [histories[comparison]]
-  if (histories.length > 1) shown.push(histories[(comparison + 1) % histories.length])
+  byId("next").hidden = result.count < 3
+  const shown = offline ? [histories[comparison]] : histories
+  if (offline && histories.length > 1) shown.push(histories[(comparison + 1) % histories.length])
   shown.forEach((history, index) => {
     const group = element("div", undefined, "path")
     group.append(element("h3", "History " + (index ? "B" : "A")))
@@ -133,10 +210,15 @@ function renderLog() {
     const row = element("div", undefined, "log-row")
     row.append(element("h3", names[entry.type]), element("span", entry.values.join(" + ")))
     if (index === evidence.length - 1) {
-      row.append(button("Undo entry", "outline", () => {
-        evidence.pop()
-        render()
-      }))
+      row.append(button("Undo entry", "outline", () => runAction(async () => {
+        if (offline) {
+          evidence.pop()
+          render()
+        } else {
+          const updated = await requestCase("/api/cases/" + storedCase.id + "/undo", { revision: storedCase.revision })
+          acceptCase(updated, current)
+        }
+      })))
     }
     log.append(row)
   })
@@ -166,14 +248,19 @@ byId("record-form").onsubmit = event => {
   event.preventDefault()
   const values = Array.from(document.querySelectorAll("#options input:checked"), input => input.value)
   const entry = { type: activeRecord, values }
-  try {
-    solve(current.runs, current.count, [...evidence, entry])
-    evidence.push(entry)
+  runAction(async () => {
+    if (offline) {
+      solve(current.runs, current.count, [...evidence, entry])
+      evidence.push(entry)
+      render()
+    } else {
+      const updated = await requestCase("/api/cases/" + storedCase.id + "/evidence", {
+        revision: storedCase.revision, record: activeRecord, values
+      })
+      acceptCase(updated, current)
+    }
     byId("record-dialog").close()
-    render()
-  } catch (error) {
-    byId("error").textContent = error.message
-  }
+  }, "error")
 }
 
 function parseCase(form) {
@@ -202,25 +289,32 @@ function parseCase(form) {
   return { ingredient, lot, count, runs: [...runs.values()] }
 }
 
-function start(next) {
-  solve(next.runs, next.count)
-  current = next
-  evidence = []
+async function start(next) {
+  if (offline) {
+    solve(next.runs, next.count)
+    current = next
+    evidence = []
+    render()
+  } else {
+    const created = await requestCase("/api/cases", caseDefinition(next))
+    acceptCase(created, next)
+  }
   showLog(false)
-  render()
 }
 
 byId("case-form").onsubmit = event => {
   event.preventDefault()
-  try {
-    start(parseCase(event.target))
+  runAction(async () => {
+    await start(parseCase(event.target))
     byId("case-dialog").close()
-  } catch (error) {
-    byId("case-error").textContent = error.message
-  }
+  }, "case-error")
 }
 
 byId("export").onclick = () => {
+  if (!offline) {
+    if (storedCase) location.assign("/api/cases/" + storedCase.id + "/distribution.csv")
+    return
+  }
   const rows = [["Ingredient", "Ingredient lot", "Run", "Finished lot", "Destination", "Packets", "Exposure"]]
   for (const row of distribution()) rows.push([current.ingredient, current.lot, ...row])
   const quote = value => {
@@ -238,14 +332,25 @@ byId("export").onclick = () => {
 
 byId("investigation").onclick = () => showLog(false)
 byId("evidence").onclick = () => showLog(true)
-byId("next").onclick = () => {
-  comparison = (comparison + 1) % result.histories.length
+byId("next").onclick = () => runAction(async () => {
+  const next = (comparison + 1) % result.count
+  if (!offline) {
+    const updated = await requestCase("/api/cases/" + storedCase.id + "?offset=" + next)
+    acceptCase(updated, current)
+  }
+  comparison = next
   renderPaths()
-}
+})
 byId("new").onclick = () => {
   byId("case-error").textContent = ""
   byId("case-dialog").showModal()
 }
-byId("reset").onclick = () => start(demo)
+byId("reset").onclick = () => runAction(() => start(demo))
 for (const cancel of document.querySelectorAll(".cancel")) cancel.onclick = () => cancel.closest("dialog").close()
-render()
+runAction(async () => {
+  if (offline) return start(demo)
+  const saved = JSON.parse(sessionStorage.getItem("recallCase"))
+  if (!saved) return start(demo)
+  const data = await requestCase("/api/cases/" + saved.id)
+  acceptCase(data, saved.demo ? demo : restoreCase(data.case))
+})
