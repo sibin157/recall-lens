@@ -3,25 +3,36 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>RecallLens · Investigation</title>
-  <link rel="stylesheet" href="style.css">
-  <script defer src="solver.js"></script>
-  <script defer src="app.js"></script>
+  <title>RecallLens · Food Recall Evidence Optimizer</title>
+  <link rel="stylesheet" href="style.css?v=2">
+  <script defer src="solver.js?v=2"></script>
+  <script defer src="app.js?v=2"></script>
 </head>
 <body>
   <header>
     <div class="wrap bar">
-      <div class="brand"><span class="lens" aria-hidden="true"></span>RecallLens</div>
+      <div class="brand">
+        <span class="lens" aria-hidden="true"></span>
+        <span>RecallLens</span>
+        <span class="engine-pill">OR-Tools CP-SAT</span>
+      </div>
       <nav aria-label="Workspace">
         <button id="investigation" aria-pressed="true">Investigation</button>
         <button id="evidence" aria-pressed="false">Evidence log <span id="entries">0</span></button>
+        <button id="adversarial-tab" aria-pressed="false">Judge Adversarial</button>
+        <button id="benchmark-tab" aria-pressed="false">50-Trial Benchmark</button>
       </nav>
-      <button id="new" class="outline"><span aria-hidden="true">＋</span> New case</button>
-      <button id="sign-out" hidden>Sign out</button>
+      <div class="bar-actions">
+        <button id="new" class="outline"><span aria-hidden="true">＋</span> New / Upload</button>
+        <button id="sign-out" hidden>Sign out</button>
+      </div>
     </div>
   </header>
+
   <main class="wrap">
-    <div class="heading">
+    <div id="scenario-bar" class="scenario-bar" aria-label="Pre-loaded factory scenarios"></div>
+
+    <div class="heading" id="case-heading">
       <div>
         <div class="eyebrow" id="case-label"></div>
         <h1 id="title"></h1>
@@ -29,59 +40,186 @@
       </div>
       <div class="actions">
         <button id="reset" class="plain">Reset demo</button>
+        <button id="open-paperwork" class="outline"><span aria-hidden="true">📄</span> Upload Paperwork</button>
+        <button id="open-notice" class="outline"><span aria-hidden="true">📢</span> Recall Notice</button>
         <button id="export" class="outline"><span aria-hidden="true">↓</span> Export CSV</button>
       </div>
     </div>
+
     <p id="service-error" role="alert" hidden></p>
+
     <div id="dashboard">
       <div class="grid">
         <section class="scope">
           <div class="panel-head">
-            <h2>Distribution list</h2>
+            <div>
+              <h2>Distribution list</h2>
+              <span class="subnote" id="solver-latency"></span>
+            </div>
             <span class="tag" id="status"></span>
           </div>
           <div class="metrics" aria-live="polite">
             <div><strong id="packets"></strong>Packets in scope</div>
-            <div><strong id="shipments"></strong>Shipments</div>
+            <div><strong id="spared"></strong>Safe stock spared</div>
+            <div><strong id="shipments"></strong>Shipments in scope</div>
             <div><strong id="histories"></strong>Possible histories</div>
           </div>
           <div class="scroll">
             <table>
-              <thead><tr><th>Run</th><th>Finished lot</th><th>Destination</th><th>Packets</th><th>Exposure</th></tr></thead>
+              <thead>
+                <tr>
+                  <th>Shipment</th>
+                  <th>Candidate run(s)</th>
+                  <th>Finished lot</th>
+                  <th>Destination</th>
+                  <th>Packets</th>
+                  <th>Exposure</th>
+                </tr>
+              </thead>
               <tbody id="rows"></tbody>
             </table>
           </div>
+          <div id="witness-callout" class="witness-callout" hidden></div>
           <div class="foot" id="scope-note"></div>
         </section>
+
         <section class="records">
-          <div class="panel-head"><h2>Missing records</h2><span id="missing"></span></div>
+          <div class="panel-head">
+            <h2>Missing records <span id="missing"></span></h2>
+            <div class="segmented" role="group" aria-label="Ranking mode">
+              <button id="rank-priority" class="seg-btn active" type="button" title="Packets narrowed per minute of retrieval effort">Time-weighted</button>
+              <button id="rank-scope" class="seg-btn" type="button" title="Raw worst-case packets remaining">Raw scope</button>
+            </div>
+          </div>
+          <div id="adaptive-banner" class="adaptive-banner" hidden></div>
           <div id="ranking"></div>
         </section>
       </div>
+
       <section class="routes">
         <div class="panel-head">
-          <h2 id="route-title">Competing histories</h2>
-          <button class="plain" id="next">Next comparison →</button>
+          <div>
+            <h2 id="route-title">Competing histories · Flow graph</h2>
+            <span class="subnote" id="route-subtitle">Ingredient Batch → Mixer / Production Run → City Shipment</span>
+          </div>
+          <div class="route-controls">
+            <div class="segmented" role="group" aria-label="History view mode">
+              <button id="view-both" class="seg-btn active" type="button">Compare A vs B</button>
+              <button id="view-a" class="seg-btn" type="button">History A</button>
+              <button id="view-b" class="seg-btn" type="button">History B</button>
+            </div>
+            <button class="plain" id="next">Next comparison →</button>
+          </div>
         </div>
+        <div id="flow-graph-wrap"></div>
         <div id="paths"></div>
       </section>
     </div>
+
     <section id="log" hidden>
       <div class="panel-head"><h2>Evidence log</h2></div>
       <div id="timeline"></div>
     </section>
-    <footer>Scope assumes complete dispatch data and verified run counts. Review missing routes and potential carryover before excluding shipments.</footer>
+
+    <section id="adversarial-view" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>Judge Adversarial Mode · Hide Random Records &amp; Test</h2>
+          <span class="subnote">Plants a valid secret ground-truth history, hides factory logs, and verifies 0% false negatives live.</span>
+        </div>
+        <div class="actions">
+          <select id="adv-scenario" aria-label="Adversarial test scenario"></select>
+          <button id="adv-start" class="primary" type="button">Hide Random Records &amp; Start</button>
+        </div>
+      </div>
+      <div id="adv-body" class="adv-body">
+        <p class="message">Select a factory scenario and click <strong>Hide Random Records &amp; Start</strong> to mask ground-truth paperwork and test RecallLens step by step.</p>
+      </div>
+    </section>
+
+    <section id="benchmark-view" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>50-Trial Automated Benchmark</h2>
+          <span class="subnote">Evaluates OR-Tools CP-SAT time-weighted minimax against chronological and random document lookup.</span>
+        </div>
+        <div class="actions">
+          <label class="inline-label">Trials <input id="bench-trials" type="number" min="10" max="200" value="50"></label>
+          <label class="inline-label">Seed <input id="bench-seed" type="number" min="1" max="99999" value="42"></label>
+          <button id="bench-run" class="primary" type="button">Run 50-Trial Benchmark</button>
+        </div>
+      </div>
+      <div id="bench-body" class="bench-body">
+        <p class="message">Click <strong>Run 50-Trial Benchmark</strong> to run 50 randomized recall investigations with planted ground truth and measure false negatives, records checked, time saved, and solver latency.</p>
+      </div>
+    </section>
+
+    <footer>Scope guarantees zero false negatives within the modeled runs, capacities, and dispatch candidates. Review unreadable logs and potential rework/carryover before excluding shipments.</footer>
   </main>
+
   <dialog id="record-dialog" aria-labelledby="record-title">
     <form id="record-form">
       <h2 id="record-title"></h2>
       <p id="instructions"></p>
       <div id="options"></div>
+      <label class="unreadable-toggle">
+        <input type="checkbox" id="mark-unreadable">
+        <span>Document is illegible or missing (preserves all feasible histories)</span>
+      </label>
       <p id="error" role="alert"></p>
       <p id="preview-result" aria-live="polite"></p>
-      <div class="actions"><button type="button" class="plain cancel">Cancel</button><button type="button" class="outline" id="preview">Preview</button><button class="primary">Apply evidence</button></div>
+      <div class="actions">
+        <button type="button" class="plain cancel">Cancel</button>
+        <button type="button" class="outline" id="preview">Preview</button>
+        <button class="primary">Apply evidence</button>
+      </div>
     </form>
   </dialog>
+
+  <dialog id="paperwork-dialog" aria-labelledby="paperwork-title">
+    <form id="paperwork-form">
+      <h2 id="paperwork-title">Messy Paperwork Capture · 1-Click Verification Gate</h2>
+      <p>Upload a photo, PDF, or text scan of a newly found mixer, shift, or dispatch sheet. RecallLens extracts candidate fields and requires human confirmation before modifying the CP-SAT model.</p>
+      <div class="demo-samples">
+        <button type="button" class="outline" id="sample-mixer-pdf">Try Sample Mixer PDF</button>
+        <button type="button" class="outline" id="sample-shift-scan">Try Sample Shift Log</button>
+      </div>
+      <label>Upload scan (PDF, PNG/JPG, or TXT)
+        <input type="file" id="paperwork-file" accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.csv">
+      </label>
+      <label>Or paste handwritten / OCR text excerpt
+        <textarea id="paperwork-text" rows="3" placeholder="e.g., MIXER LOG · BATCH S17 · RUN R2 · 1000 g"></textarea>
+      </label>
+      <div id="paperwork-preview-wrap" hidden>
+        <img id="paperwork-img-preview" alt="Uploaded paperwork preview" hidden>
+        <div id="paperwork-extracted" class="extracted-card"></div>
+        <div id="paperwork-verify-options"></div>
+      </div>
+      <p id="paperwork-error" role="alert"></p>
+      <div class="actions">
+        <button type="button" class="plain cancel">Cancel</button>
+        <button type="button" class="outline" id="paperwork-extract-btn">Extract Fields</button>
+        <button type="submit" class="primary" id="paperwork-commit-btn" disabled>Verify &amp; Apply to Model</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="notice-dialog" aria-labelledby="notice-title">
+    <div class="notice-modal">
+      <div class="panel-head compact">
+        <h2 id="notice-title">Targeted Distributor &amp; Shopkeeper Recall Notice</h2>
+        <button type="button" class="plain cancel">Close</button>
+      </div>
+      <div id="notice-summary" class="notice-summary"></div>
+      <pre id="notice-text" class="notice-pre"></pre>
+      <div class="actions">
+        <button type="button" class="outline" id="notice-copy">Copy Notice</button>
+        <button type="button" class="outline" id="notice-download">Download .txt</button>
+        <button type="button" class="primary" id="notice-print">Print / Save PDF</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="sign-in" aria-labelledby="sign-in-title">
     <form id="login-form">
       <h2 id="sign-in-title">Sign in to RecallLens</h2>
@@ -92,10 +230,17 @@
       <div class="actions"><button class="primary">Sign in</button></div>
     </form>
   </dialog>
+
   <dialog id="case-dialog" aria-labelledby="case-title">
     <form id="case-form">
-      <h2 id="case-title">New investigation</h2>
-      <p>Starting a case replaces the current investigation. Use a complete dispatch list. Each run has one finished lot and can have multiple shipments.</p>
+      <h2 id="case-title">New investigation or CSV/JSON upload</h2>
+      <p>Upload a structured RecallLens JSON / CSV file, or enter production and dispatch rows manually.</p>
+      <div class="upload-box">
+        <label>Import JSON or CSV file
+          <input type="file" id="case-file-input" accept=".json,.csv">
+        </label>
+        <small>CSV columns: <code>run_id,shift,finished_lot,destination_city,packets[,candidates][,shipment_id][,recipient][,address][,phone]</code></small>
+      </div>
       <div class="fields">
         <label>Ingredient<input required name="ingredient" maxlength="60" placeholder="Spice mix"></label>
         <label>Ingredient lot<input required name="lot" maxlength="30" placeholder="S17"></label>
@@ -103,7 +248,7 @@
       </div>
       <label>Dispatches <small>One per line, up to 16 runs</small>
         <p>Run, Shift, Finished lot, Destination, Packets</p>
-        <textarea name="data" required rows="6" placeholder="Run, Shift, Finished lot, Destination, Packets&#10;R1, Morning, F101, Kochi, 2500&#10;R2, Morning, F102, Chennai, 2500"></textarea>
+        <textarea name="data" required rows="5" placeholder="R1, Morning, F101, Kochi, 2500&#10;R2, Morning, F102, Chennai, 2500"></textarea>
       </label>
       <p id="case-error" role="alert"></p>
       <div class="actions"><button type="button" class="plain cancel">Cancel</button><button class="primary">Start investigation</button></div>

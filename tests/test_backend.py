@@ -1,13 +1,15 @@
 import csv
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from recall.auth import SupabaseAuth
-from recall.models import Case
-from recall.solver import analyze
+from recall.models import Case, Evidence
+from recall.paperwork import build_sample_pdf
+from recall.solver import analyze, verify_shipment_reachability_cpsat
 from server import create_app
 
 
@@ -192,3 +194,99 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.get("/server.py").status_code, 404)
         with self.client.get("/") as page:
             self.assertEqual(page.status_code, 200)
+
+    def test_time_weighted_ranking_prioritizes_packets_per_minute(self):
+        case_data = example()
+        case_data["retrieval_times"] = {"mixer": 45, "shift": 5}
+        case_obj = Case(**case_data)
+        res_priority = analyze(case_obj, [], rank_by="priority")
+        self.assertEqual(res_priority["ranking"][0]["record"], "shift")
+        self.assertEqual(res_priority["ranking"][0]["priority_score"], 1000.0)
+        self.assertAlmostEqual(res_priority["ranking"][1]["priority_score"], 166.67, places=2)
+        res_raw = analyze(case_obj, [], rank_by="worst_packets")
+        self.assertEqual(res_raw["ranking"][0]["record"], "mixer")
+
+    def test_joint_cpsat_reachability_matches_enumerated_scope(self):
+        path = Path(__file__).resolve().parents[1] / "examples" / "ambiguous-dispatch.json"
+        case_obj = Case.model_validate_json(path.read_text())
+        ev = [Evidence(revision=0, record="mixer", values=["R1"])]
+        result = analyze(case_obj, ev)
+        scope_ids = {row["id"] for row in result["distribution"]}
+        reachable = verify_shipment_reachability_cpsat(case_obj, ev)
+        self.assertEqual({sid for sid, ok in reachable.items() if ok}, scope_ids)
+        self.assertEqual(scope_ids, {"D1", "D2"})
+
+    def test_prd_endpoints_scenarios_benchmark_notice_paperwork_adversarial(self):
+        scenarios_resp = self.client.get("/api/scenarios")
+        self.assertEqual(scenarios_resp.status_code, 200)
+        scenarios = scenarios_resp.json["scenarios"]
+        self.assertEqual(len(scenarios), 3)
+
+        # /api/analyze & /api/reveal on scenario 2 (time-weighted showcase)
+        sc2_case = scenarios[1]["case"]
+        an_resp = self.client.post("/api/analyze", json={"case": sc2_case})
+        self.assertEqual(an_resp.status_code, 200)
+        self.assertEqual(an_resp.json["result"]["solver_engine"], "OR-Tools CP-SAT")
+        self.assertEqual(an_resp.json["result"]["ranking"][0]["record"], "shift")
+        self.assertLess(an_resp.json["solve_time_ms"], 500.0)
+
+        rev_resp = self.client.post("/api/reveal", json={
+            "case": sc2_case, "evidence": [], "record": "shift", "values": ["Morning"],
+        })
+        self.assertEqual(rev_resp.status_code, 200)
+        self.assertEqual(rev_resp.json["result"]["packets_in_scope"], 6000)
+
+        # /api/notice
+        notice_resp = self.client.post("/api/notice", json={"case": sc2_case, "evidence": [{"record": "shift", "values": ["Morning"]}]})
+        self.assertEqual(notice_resp.status_code, 200)
+        self.assertEqual(notice_resp.json["packets_in_scope"], 6000)
+        self.assertEqual(notice_resp.json["packets_spared"], 12000)
+        self.assertIn("FSSAI", notice_resp.json["notice_text"])
+
+        # /api/benchmark (50 randomized trials)
+        bench_resp = self.client.post("/api/benchmark", json={"trials": 50, "seed": 42})
+        self.assertEqual(bench_resp.status_code, 200)
+        bench = bench_resp.json
+        self.assertEqual(bench["trials"], 50)
+        self.assertEqual(bench["false_negatives"], 0)
+        self.assertGreaterEqual(bench["record_reduction_vs_chronological_pct"], 40.0)
+        self.assertTrue(bench["sub_500ms_sla_met"])
+
+        # /api/adversarial/start + full reveal loop checking 0 false negatives
+        adv_resp = self.client.post("/api/adversarial/start", json={"scenario_id": "milk-powder-p09", "seed": 7})
+        self.assertEqual(adv_resp.status_code, 200)
+        adv_data = adv_resp.json
+        adv = adv_data["adversarial"]
+        truth_exposed = set(adv["ground_truth"]["exposed_shipments"])
+        ev = []
+        res = adv_data["result"]
+        while res["packets_in_scope"] > adv["ground_truth"]["target_packets"] and res["ranking"]:
+            rec = res["ranking"][0]["record"]
+            step_resp = self.client.post("/api/reveal", json={
+                "case": adv_data["case"], "evidence": ev, "record": rec, "values": adv["masked_answers"][rec],
+            })
+            self.assertEqual(step_resp.status_code, 200)
+            ev = step_resp.json["evidence"]
+            res = step_resp.json["result"]
+            self.assertTrue(truth_exposed <= {row["id"] for row in res["distribution"]})
+
+        # /api/paperwork/extract (sample PDF extraction + multipart upload)
+        pw_resp = self.client.post("/api/paperwork/extract", json={"case": sc2_case, "sample": "mixer_pdf", "run_id": "R2"})
+        self.assertEqual(pw_resp.status_code, 200)
+        pw = pw_resp.json
+        self.assertTrue(pw["requires_human_verification"])
+        self.assertEqual(pw["record_type"], "mixer")
+        self.assertEqual(pw["suggested_values"], ["R2"])
+        self.assertTrue(pw["lot_matches_case"])
+
+        pdf_bytes = build_sample_pdf(Case(**sc2_case), "R3")
+        mp_resp = self.client.post("/api/paperwork/extract", data={
+            "case": json.dumps(sc2_case),
+            "file": (io.BytesIO(pdf_bytes), "cold-room-mixer.pdf"),
+        }, content_type="multipart/form-data")
+        self.assertEqual(mp_resp.status_code, 200)
+        self.assertEqual(mp_resp.json["suggested_values"], ["R3"])
+
+        for asset in ("/", "/app.js", "/style.css", "/solver.js"):
+            with self.client.get(asset) as resp:
+                self.assertEqual(resp.status_code, 200)
