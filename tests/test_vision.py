@@ -40,6 +40,14 @@ class VisionTests(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 422)
 
+    def test_general_paperwork_reads_pixels(self):
+        image = (SAMPLES / "records" / "mixer.jpg").read_bytes()
+        response = self.client.post(self.url + "/paperwork", data={"file": (io.BytesIO(image), "sheet.jpg")})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["suggested_values"], ["R1"])
+        self.assertTrue(response.json["lot_matches_case"])
+        self.assertEqual(self.client.get(self.url).json, self.created)
+
     def test_real_model_reads_and_binds_evidence(self):
         self.assertEqual(self.scan("other").status_code, 409)
         scan = self.scan("mixer").json

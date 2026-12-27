@@ -51,4 +51,6 @@ The solver enumerates affected run sets and feasible shipment assignments. It ch
 
 For each answer, the solver counts each shipment in the union once. The largest remaining packet count is the worst case. The two-step plan minimizes that worst case across every first answer, choosing a second document separately for each branch. A null second document means no further guaranteed reduction.
 
-The backend accepts up to 16 runs and 64 shipments. It returns HTTP 422 with `search_limit` if the search exceeds 300,000 assignment nodes or 50,000 histories. No partial scope is published. When the two-step calculation exceeds its separate work limit, `planning_limited` is true and the complete single-document ranking remains available.
+The backend uses OR-Tools CP-SAT to enumerate feasible assignments for up to 16 runs and 64 shipments. It returns HTTP 422 with `search_limit` if the search exceeds 50,000 histories or cannot certify completeness. No partial scope is published. When the two-step calculation exceeds its separate work limit, `planning_limited` is true and the complete single-document ranking remains available.
+
+Set `rank_by=worst_packets` to minimize the largest remaining scope, or `rank_by=priority` for guaranteed reduction per retrieval minute. The case definition accepts `retrieval_times` in minutes and optional `record_labels` keyed by document ID. The two-step plan minimizes remaining packets.

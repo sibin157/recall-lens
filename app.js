@@ -1,30 +1,101 @@
 const byId = id => document.getElementById(id)
-const number = value => value.toLocaleString("en-IN")
+const number = value => Number(value || 0).toLocaleString("en-IN")
+const SVG_NS = "http://www.w3.org/2000/svg"
+
+const FALLBACK_SCENARIOS = [
+  {
+    id: "spice-mix-s17",
+    name: "Spice Mix · Lot S17 (Mixer vs. Shift)",
+    subtitle: "4 runs · 10,000 packets · PRD Baseline Example",
+    description: "Exactly one of four runs used contaminated spice lot S17. Mixer log narrows to 2,500 packets vs. Shift log's 5,000.",
+    case: {
+      scenario_id: "spice-mix-s17",
+      title: "Spice Mix · Lot S17",
+      factory: "Kochi Packaging Unit #1",
+      ingredient: "Spice mix",
+      lot: "S17",
+      affected_count: 1,
+      retrieval_times: { mixer: 15, shift: 15 },
+      runs: [
+        { id: "R1", shift: "Morning", lot: "F101", mixer_id: "MX-1" },
+        { id: "R2", shift: "Morning", lot: "F102", mixer_id: "MX-2" },
+        { id: "R3", shift: "Afternoon", lot: "F103", mixer_id: "MX-1" },
+        { id: "R4", shift: "Afternoon", lot: "F104", mixer_id: "MX-2" }
+      ],
+      shipments: [
+        { id: "D1", destination: "Kochi", packets: 2500, candidates: ["R1"] },
+        { id: "D2", destination: "Chennai", packets: 2500, candidates: ["R2"] },
+        { id: "D3", destination: "Bengaluru", packets: 2500, candidates: ["R3"] },
+        { id: "D4", destination: "Hyderabad", packets: 2500, candidates: ["R4"] }
+      ]
+    }
+  },
+  {
+    id: "mustard-oil-m42",
+    name: "Mustard Oil · Lot M42 (Time-Weighted Showcase)",
+    subtitle: "6 runs · 18,000 packets · 5 min ERP vs. 45 min Cold-Storage Binder",
+    description: "Cold-storage Mixer Binder takes 45 min vs. 5 min Digital ERP Shift Export. Time-weighted minimax prioritizes packets narrowed per minute.",
+    case: {
+      scenario_id: "mustard-oil-m42",
+      title: "Cold-Pressed Mustard Oil · Lot M42",
+      factory: "Jaipur Bottling Plant #2",
+      ingredient: "Cold-pressed mustard oil",
+      lot: "M42",
+      affected_count: 1,
+      retrieval_times: { mixer: 45, shift: 5 },
+      record_labels: { mixer: "Cold-Storage Paper Mixer Binder", shift: "Digital ERP Shift Export" },
+      runs: [
+        { id: "R1", shift: "Morning", lot: "MO-201", mixer_id: "PRESS-A" },
+        { id: "R2", shift: "Morning", lot: "MO-202", mixer_id: "PRESS-B" },
+        { id: "R3", shift: "Afternoon", lot: "MO-203", mixer_id: "PRESS-A" },
+        { id: "R4", shift: "Afternoon", lot: "MO-204", mixer_id: "PRESS-B" },
+        { id: "R5", shift: "Night", lot: "MO-205", mixer_id: "PRESS-A" },
+        { id: "R6", shift: "Night", lot: "MO-206", mixer_id: "PRESS-B" }
+      ],
+      shipments: [
+        { id: "D1", destination: "Jaipur", packets: 3000, candidates: ["R1"] },
+        { id: "D2", destination: "Lucknow", packets: 3000, candidates: ["R2"] },
+        { id: "D3", destination: "New Delhi", packets: 3000, candidates: ["R3"] },
+        { id: "D4", destination: "Kanpur", packets: 3000, candidates: ["R4"] },
+        { id: "D5", destination: "Bhopal", packets: 3000, candidates: ["R5"] },
+        { id: "D6", destination: "Indore", packets: 3000, candidates: ["R6"] }
+      ]
+    }
+  }
+]
+
+let scenarios = FALLBACK_SCENARIOS
+let currentCase = FALLBACK_SCENARIOS[0].case
+let evidence = []
+let result
+let comparison = 0
+let activeRecord
+let rankMode = "priority"
+let historyView = "both"
 const offline = location.protocol === "file:"
-const basic = {
-  ingredient: "Spice mix", lot: "S17", affected_count: 1,
-  runs: ["Morning", "Morning", "Afternoon", "Afternoon"].map((shift, i) => ({
-    id: "R" + (i + 1), lot: "F" + (101 + i), shift
-  })),
-  shipments: ["Kochi", "Chennai", "Bengaluru", "Hyderabad"].map((destination, i) => ({
-    id: "D" + (i + 1), destination, packets: 2500, candidates: ["R" + (i + 1)]
-  }))
-}
-let state
-let isDemo = false
+let storedCase
+let pending = false
 let auth
 let accessToken
-let pending = false
-let activeRecord
+let advState = null
+let latestNotice = null
+let extractedPaperwork = null
 let draft
-let comparison = 0
-let focusShipment
 let picture
 
 function element(tag, text, className) {
   const node = document.createElement(tag)
   if (text !== undefined) node.textContent = text
   if (className) node.className = className
+  return node
+}
+
+function svgEl(tag, attrs = {}, text) {
+  const node = document.createElementNS(SVG_NS, tag)
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v !== undefined && v !== null) node.setAttribute(k, String(v))
+  }
+  if (text !== undefined) node.textContent = text
   return node
 }
 
@@ -35,32 +106,118 @@ function button(label, className, action) {
   return node
 }
 
-function recordName(record) {
+function recordDisplayName(record) {
+  if (currentCase.record_labels && currentCase.record_labels[record]) return currentCase.record_labels[record]
   if (record === "mixer") return "Mixer log"
   if (record === "shift") return "Shift log"
-  return "Dispatch " + record.slice(9)
+  if (record.startsWith("dispatch:")) return "Dispatch · " + record.slice(9)
+  return record
 }
 
-function answer(values) {
-  return values ? values.join(" + ") : "Unreadable"
+function offlineConvertCase(rawCase) {
+  const runs = rawCase.runs.map(run => {
+    const dispatches = rawCase.shipments
+      .filter(s => (s.candidates || [rawCase.runs[0].id])[0] === run.id)
+      .map(s => ({ city: s.destination, packets: s.packets, id: s.id }))
+    return {
+      ...run,
+      dispatches,
+      packets: dispatches.reduce((sum, d) => sum + d.packets, 0)
+    }
+  })
+  return { ingredient: rawCase.ingredient, lot: rawCase.lot, count: rawCase.affected_count || 1, runs }
 }
 
-function clearSession() {
-  sessionStorage.removeItem("recallToken")
-  sessionStorage.removeItem("recallCase")
+function fromOfflineSolve(rawCase, ev) {
+  const simple = offlineConvertCase(rawCase)
+  const solved = solve(simple.runs, simple.count, ev.filter(entry => entry.values))
+  const totalAll = rawCase.shipments.reduce((s, sh) => s + sh.packets, 0)
+  const distribution = []
+  const cleared = []
+  for (const sh of rawCase.shipments) {
+    const cand = (sh.candidates || [rawCase.runs[0].id])[0]
+    const runObj = simple.runs.find(r => r.id === cand)
+    const count = solved.appearances.get(runObj) || 0
+    if (count > 0) {
+      distribution.push({
+        ...sh,
+        exposure: count === solved.histories.length ? "confirmed" : "possible",
+        possible_origins: [cand],
+        included_witness: { affected_runs: { [cand]: null }, origins: { [sh.id]: cand }, exposed_shipments: [sh.id] },
+        excluded_witness: null
+      })
+    } else {
+      cleared.push(sh)
+    }
+  }
+  const ranking = solved.ranking.map(r => {
+    const t = (rawCase.retrieval_times && rawCase.retrieval_times[r.type]) || 10
+    return {
+      record: r.type,
+      label: recordDisplayName(r.type),
+      retrieval_time_min: t,
+      worst_packets: r.worst,
+      guaranteed_reduction: r.reduction,
+      priority_score: Number((r.reduction / t).toFixed(2)),
+      outcomes: r.outcomes.map(o => ({ ...o, histories: 1 }))
+    }
+  })
+  if (rankMode === "priority") {
+    ranking.sort((a, b) => b.priority_score - a.priority_score || a.worst_packets - b.worst_packets)
+  } else {
+    ranking.sort((a, b) => a.worst_packets - b.worst_packets || a.retrieval_time_min - b.retrieval_time_min)
+  }
+  const histories = solved.histories.map(h => {
+    const affected_runs = Object.fromEntries(h.runs.map(r => [r.id, null]))
+    const origins = Object.fromEntries(rawCase.shipments.map(s => [s.id, (s.candidates || [rawCase.runs[0].id])[0]]))
+    const exposed_shipments = rawCase.shipments.filter(s => origins[s.id] in affected_runs).map(s => s.id)
+    return { affected_runs, origins, exposed_shipments }
+  })
+  const makeFlow = (h, label) => ({
+    label,
+    ...h,
+    flow_graph: {
+      ingredient: rawCase.ingredient,
+      batch_lot: rawCase.lot,
+      runs: Object.keys(h.affected_runs).map(id => {
+        const r = rawCase.runs.find(x => x.id === id)
+        return { id, shift: r.shift, finished_lot: r.lot, mixer_id: r.mixer_id || null, grams: null }
+      }),
+      shipments: h.exposed_shipments.map(sid => {
+        const s = rawCase.shipments.find(x => x.id === sid)
+        const r = rawCase.runs.find(x => x.id === h.origins[sid])
+        return { id: sid, origin_run: h.origins[sid], destination: s.destination, packets: s.packets, finished_lot: r.lot }
+      })
+    }
+  })
+  const first = histories[comparison % histories.length]
+  const second = histories.length > 1 ? histories[(comparison + 1) % histories.length] : null
+  const competing_histories = [first && makeFlow(first, "History A"), second && makeFlow(second, "History B")].filter(Boolean)
+  return {
+    solver_engine: "Offline Exact JS",
+    rank_mode: rankMode,
+    history_count: histories.length,
+    packets_in_scope: solved.total,
+    total_packets: totalAll,
+    packets_spared: totalAll - solved.total,
+    distribution,
+    cleared_shipments: cleared,
+    histories: [first, second].filter(Boolean),
+    competing_histories,
+    ranking,
+    two_step_plan: null
+  }
 }
 
-async function requestCase(url, body, download = false) {
+async function requestJson(url, body, download = false) {
   const headers = {}
   if (accessToken) headers.Authorization = "Bearer " + accessToken
-  const form = body instanceof FormData
-  if (body && !form) headers["Content-Type"] = "application/json"
-  const options = { headers }
-  if (body) {
-    options.method = "POST"
-    options.body = form ? body : JSON.stringify(body)
-  }
-  const response = await fetch(url, options)
+  if (body && !(body instanceof FormData)) headers["Content-Type"] = "application/json"
+  const response = await fetch(url, {
+    method: body ? "POST" : "GET",
+    headers,
+    body: body ? (body instanceof FormData ? body : JSON.stringify(body)) : undefined
+  })
   if (response.status === 401 && auth) {
     clearSession()
     location.reload()
@@ -68,124 +225,161 @@ async function requestCase(url, body, download = false) {
   }
   if (download && response.ok) return response.blob()
   const data = await response.json()
-  if (!response.ok) throw new Error(data.details?.[0]?.msg || data.error)
+  if (!response.ok) throw new Error(data.details?.[0]?.msg || data.error || "Request failed")
   return data
+}
+
+function acceptCase(data) {
+  storedCase = data
+  currentCase = data.case
+  evidence = data.evidence.map(entry => ({ type: entry.record, values: entry.values }))
+  result = data.result
+  sessionStorage.setItem("recallCase", JSON.stringify({ id: data.id }))
+  renderScenarioBar()
+  render()
 }
 
 async function runAction(action, errorId = "service-error") {
   if (pending) return
   pending = true
   const errorBox = byId(errorId)
-  errorBox.textContent = ""
-  errorBox.hidden = true
+  if (errorBox) {
+    errorBox.textContent = ""
+    errorBox.hidden = true
+  }
   try {
     await action()
   } catch (error) {
-    errorBox.hidden = false
-    errorBox.textContent = error.message
+    if (errorBox) {
+      errorBox.hidden = false
+      errorBox.textContent = error.message
+    }
   } finally {
     pending = false
   }
 }
 
-function showLog(open) {
-  byId("dashboard").hidden = open
-  byId("log").hidden = !open
-  byId("investigation").setAttribute("aria-pressed", !open)
-  byId("evidence").setAttribute("aria-pressed", open)
-  if (!open) drawLinks()
+function switchTab(tab) {
+  const tabs = {
+    investigation: ["dashboard", "case-heading", "scenario-bar"],
+    evidence: ["log", "case-heading"],
+    adversarial: ["adversarial-view"],
+    benchmark: ["benchmark-view"]
+  }
+  const showIds = new Set(tabs[tab])
+  for (const id of ["dashboard", "log", "adversarial-view", "benchmark-view", "case-heading", "scenario-bar"]) {
+    byId(id).hidden = !showIds.has(id)
+  }
+  byId("investigation").setAttribute("aria-pressed", tab === "investigation")
+  byId("evidence").setAttribute("aria-pressed", tab === "evidence")
+  if (tab === "investigation") drawLinks()
+  byId("adversarial-tab").setAttribute("aria-pressed", tab === "adversarial")
+  byId("benchmark-tab").setAttribute("aria-pressed", tab === "benchmark")
 }
 
-function localSnapshot(input, events) {
-  const evidence = events.map(event => event.entry)
-  const runs = input.runs.map(run => ({
-    ...run, packets: input.shipments.filter(s => s.candidates[0] === run.id)
-      .reduce((sum, s) => sum + s.packets, 0)
-  }))
-  const solved = solve(runs, input.affected_count, evidence.map(entry => ({
-    type: entry.record, values: entry.values
-  })))
-  const histories = solved.histories.map(history => ({
-    affected_runs: Object.fromEntries(history.runs.map(run => [run.id, null])),
-    origins: Object.fromEntries(input.shipments.map(s => [s.id, s.candidates[0]])),
-    exposed_shipments: input.shipments.filter(s => history.answers.mixer.includes(s.candidates[0])).map(s => s.id)
-  }))
-  const distribution = input.shipments.filter(s => solved.scope.some(run => run.id === s.candidates[0])).map(s => {
-    const included = histories.find(h => h.exposed_shipments.includes(s.id))
-    const excluded = histories.find(h => !h.exposed_shipments.includes(s.id))
-    return { ...s, possible_origins: s.candidates, exposure: excluded ? "possible" : "confirmed",
-      included_witness: included, excluded_witness: excluded }
-  })
-  const ranking = solved.ranking.map(row => ({
-    record: row.type, worst_packets: row.worst, guaranteed_reduction: row.reduction, outcomes: row.outcomes
-  }))
-  return { case: input, evidence, events, revision: events.length, result: {
-    distribution, ranking, histories, history_count: histories.length, packets_in_scope: solved.total
-  }}
-}
-
-function accept(data, demo = isDemo) {
-  state = data
-  isDemo = demo
-  comparison = 0
-  focusShipment = null
-  if (!offline) sessionStorage.setItem("recallCase", JSON.stringify({ id: data.id, demo }))
-  render()
-}
-
-async function start(input, demo = false) {
-  const data = offline ? localSnapshot(input, []) : await requestCase("/api/cases", input)
-  accept(data, demo)
-  showLog(false)
-}
-
-function startDemo() {
-  return runAction(async () => {
-    const input = offline ? basic : await requestCase("/examples/ambiguous-dispatch.json")
-    await start(input, true)
-  })
+function renderScenarioBar() {
+  const bar = byId("scenario-bar")
+  bar.replaceChildren(element("span", "Scenarios:", "scenario-bar-label"))
+  for (const sc of scenarios) {
+    const active = currentCase.scenario_id === sc.id
+    const name = sc.name.split(" (")[0].replace(" · Lot ", " · ")
+    const btn = button(name, active ? "scenario-pill active" : "scenario-pill", () => {
+      runAction(() => startCase(sc.case))
+    })
+    btn.title = sc.subtitle
+    bar.append(btn)
+  }
+  const sel = byId("adv-scenario")
+  const prevVal = sel.value
+  sel.replaceChildren(
+    ...scenarios.map(sc => {
+      const opt = element("option", sc.name)
+      opt.value = sc.id
+      return opt
+    }),
+    (() => {
+      const opt = element("option", "Current active case (" + currentCase.lot + ")")
+      opt.value = "__current__"
+      return opt
+    })()
+  )
+  if (prevVal && [...sel.options].some(o => o.value === prevVal)) sel.value = prevVal
 }
 
 function render() {
-  const { case: input, result, evidence } = state
-  const resolved = result.distribution.every(s => s.exposure === "confirmed")
-  const total = input.shipments.reduce((sum, s) => sum + s.packets, 0)
-  byId("case-label").textContent = isDemo ? "Openverse   /   Demo investigation" : "Investigation   /   " + input.lot
-  byId("title").textContent = input.ingredient + " · Lot " + input.lot
-  byId("summary").textContent = input.consumed_grams
-    ? number(input.consumed_grams) + " g consumed · " + input.runs.length + " production runs"
-    : input.affected_count + " of " + input.runs.length + " runs used the lot"
-  byId("reset").textContent = isDemo ? "Reset demo" : "Start demo"
+  if (offline) {
+    result = fromOfflineSolve(currentCase, evidence)
+  }
+  const resolved = result.distribution.every(d => d.exposure === "confirmed")
+  const activeScenario = scenarios.find(s => s.id === currentCase.scenario_id)
+  byId("case-label").textContent = (currentCase.factory || (activeScenario ? "Pre-loaded scenario" : "Custom case")) + "   /   OpenVerse '26"
+  byId("title").textContent = currentCase.ingredient + " · Lot " + currentCase.lot
+  const runSummary = currentCase.consumed_grams
+    ? number(currentCase.consumed_grams) + " g consumed across " + currentCase.runs.length + " production runs."
+    : (currentCase.affected_count || 1) + " of " + currentCase.runs.length + " production runs used this ingredient lot."
+  byId("summary").textContent = activeScenario && activeScenario.id !== "scan-s17" ? activeScenario.description : runSummary
   byId("entries").textContent = evidence.length
-  byId("status").textContent = resolved ? "Scope confirmed" : "Under investigation"
+  byId("reset").textContent = currentCase.scenario_id === scenarios[0].id ? "Reset demo" : "Load default demo"
+  byId("status").textContent = resolved ? "Scope resolved" : "Under investigation"
   byId("status").classList.toggle("resolved", resolved)
+  byId("solver-latency").textContent = result.solver_engine || "OR-Tools CP-SAT"
   byId("packets").textContent = number(result.packets_in_scope)
-  byId("shipments").textContent = result.distribution.length
+  byId("spared").textContent = number(result.packets_spared || 0)
+  byId("shipments").textContent = number(result.distribution.length)
   byId("histories").textContent = number(result.history_count)
-  const excluded = total - result.packets_in_scope
-  byId("scope-note").textContent = resolved && result.history_count > 1
-    ? "All " + number(result.history_count) + " histories agree on exposure. Other shipment origins can still differ."
-    : excluded ? number(excluded) + " packets ruled out · " + number(total) + " originally shipped"
-    : "All " + number(total) + " packets are in scope. Select a destination to compare its histories."
+
+  const lotsByRun = new Map(currentCase.runs.map(r => [r.id, r.lot]))
+  byId("rows").replaceChildren(...result.distribution.map(row => {
+    const tr = element("tr", undefined, row.exposure === "possible" ? "clickable" : "")
+    const origins = row.possible_origins.join(" | ")
+    const finishedLots = [...new Set(row.possible_origins.map(rid => lotsByRun.get(rid) || rid))].join(" | ")
+    const destText = row.recipient ? `${row.destination} (${row.recipient})` : row.destination
+    const cells = [
+      row.id,
+      origins,
+      finishedLots,
+      destText,
+      number(row.packets),
+      row.exposure === "confirmed" ? "Confirmed" : "Possible"
+    ]
+    cells.forEach((val, idx) => {
+      const td = element("td", val)
+      if (idx === 5) td.className = row.exposure
+      tr.append(td)
+    })
+    if (row.exposure === "possible") {
+      tr.title = "Click to inspect why this shipment stays in scope (included vs. excluded witness)"
+      tr.onclick = () => showWitnessCallout(row)
+    }
+    return tr
+  }))
+
+  byId("witness-callout").hidden = true
+  const note = byId("scope-note")
+  note.replaceChildren()
+  const excludedCount = result.cleared_shipments ? result.cleared_shipments.length : 0
+  note.append(element("span", result.packets_spared
+    ? `${number(result.packets_spared)} packets ruled out across ${excludedCount} shipments.`
+    : "Select a destination to see why it remains in scope."))
+
+  if (result.cleared_shipments && result.cleared_shipments.length) {
+    const det = element("details", undefined, "cleared-list")
+    det.append(element("summary", `View ${result.cleared_shipments.length} excluded shipments`))
+    for (const cs of result.cleared_shipments) {
+      det.append(element("div", `${cs.id} · ${cs.destination} — ${number(cs.packets)} packets (0 feasible contamination paths)`))
+    }
+    note.append(det)
+  }
+
   renderMap()
-  renderRanking(resolved)
+  renderRanking()
+  renderFlowGraph()
   renderPaths()
   renderLog()
-  const table = byId("rows")
-  table.replaceChildren()
-  for (const shipment of result.distribution) {
-    const tr = element("tr")
-    const origins = shipment.possible_origins
-    const lots = input.runs.filter(r => origins.includes(r.id)).map(r => r.lot)
-    const cells = [shipment.id, origins.join(" / "), lots.join(" / "), shipment.destination,
-      number(shipment.packets), shipment.exposure === "confirmed" ? "Confirmed" : "Possible"]
-    cells.forEach((value, i) => tr.append(element("td", value, i === 5 ? shipment.exposure : "")))
-    table.append(tr)
-  }
 }
 
 function renderMap() {
-  const { case: input, result } = state
+  const input = currentCase
   byId("origin-lot").textContent = input.lot
   byId("stock").textContent = input.consumed_grams ? number(input.consumed_grams) + " g" : "Suspect lot"
   const runs = byId("runs")
@@ -202,11 +396,10 @@ function renderMap() {
   for (const shipment of input.shipments) {
     const row = result.distribution.find(s => s.id === shipment.id)
     const node = button("", "node destination", () => {
-      focusShipment = row
-      renderPaths()
-      byId("route-title").scrollIntoView({ block: "center", behavior: "smooth" })
+      showWitnessCallout(row)
+      byId("witness-callout").scrollIntoView({ block: "center", behavior: "smooth" })
     })
-    node.disabled = !row
+    node.disabled = !row || row.exposure === 'confirmed'
     node.classList.toggle("inactive", !row)
     node.classList.toggle("confirmed", row?.exposure === "confirmed")
     const caption = shipment.id + " · " + number(shipment.packets) + " pkts"
@@ -217,7 +410,7 @@ function renderMap() {
 }
 
 function drawLinks() {
-  if (!state || byId("dashboard").hidden) return
+  if (!result || byId("dashboard").hidden) return
   const svg = byId("connections")
   svg.replaceChildren()
   const canvas = svg.getBoundingClientRect()
@@ -236,9 +429,9 @@ function drawLinks() {
     path.setAttribute("class", style)
     svg.append(path)
   }
-  const { case: input, result } = state
+  const input = currentCase
   const certainRuns = new Set()
-  for (const entry of state.evidence) {
+  for (const entry of (storedCase?.evidence || [])) {
     if (!entry.record.startsWith("dispatch:") || !entry.values) continue
     const id = entry.record.slice(9)
     if (result.distribution.some(s => s.id === id)) continue
@@ -263,67 +456,10 @@ function drawLinks() {
 }
 new ResizeObserver(drawLinks).observe(byId("map"))
 
-function renderRanking(resolved) {
-  const { ranking, two_step_plan: plan, packets_in_scope: total } = state.result
-  const box = byId("ranking")
-  const strategy = byId("plan")
-  box.replaceChildren()
-  strategy.replaceChildren()
-  strategy.hidden = true
-  byId("missing").textContent = resolved ? "Complete" : ranking.length + " missing"
-  if (resolved || !ranking.length) {
-    box.append(element("h3", resolved ? "Distribution list ready" : "No more records available"))
-    box.append(element("p", resolved
-      ? "Every remaining shipment contains the lot in all feasible histories. Review and export the list."
-      : "Keep all possible shipments in scope until more evidence is available."))
-    if (resolved) {
-      const explanation = state.result.distribution.map(explainCapacity).find(Boolean)
-      if (explanation) box.append(element("p", explanation, "inference"))
-      box.append(button("Export distribution list", "primary", () => byId("export").click()))
-    }
-    return
-  }
-  const recommended = plan && plan.worst_packets < ranking[0].worst_packets
-    ? ranking.find(r => r.record === plan.first_record) : ranking[0]
-  const best = recommended.guaranteed_reduction
-  box.append(element("div", best || plan?.worst_packets < total ? "Retrieve first" : "No guaranteed reduction", "eyebrow"))
-  box.append(element("h3", recordName(recommended.record)))
-  box.append(element("strong", "−" + number(best) + " packets", "reduction"))
-  box.append(element("p", "Guaranteed reduction · At most " + number(recommended.worst_packets) + " left"))
-  const outcomes = element("details")
-  outcomes.append(element("summary", "View " + recommended.outcomes.length + " possible outcomes"))
-  for (const item of recommended.outcomes) {
-    outcomes.append(element("div", answer(item.values) + " → " + number(item.packets) + " packets"))
-  }
-  const label = recommended.record.startsWith("dispatch:") ? recordName(recommended.record) : recordName(recommended.record).toLowerCase()
-  box.append(outcomes, button(offline ? "Enter record" : "Scan " + label,
-    "primary", () => openRecord(recommended.record)))
-  const alternatives = ranking.filter(r => r !== recommended)
-  if (alternatives.length) {
-    const other = element("details", undefined, "alternatives")
-    other.append(element("summary", "Other records (" + alternatives.length + ")"))
-    for (const item of alternatives) {
-      other.append(button(recordName(item.record) + " · −" + number(item.guaranteed_reduction), "plain",
-        () => openRecord(item.record)))
-    }
-    box.append(other)
-  }
-  if (!plan || plan.worst_packets >= recommended.worst_packets) return
-  strategy.hidden = false
-  const head = element("div", undefined, "plan-head")
-  head.append(element("h2", "Two-record plan"), element("strong", "At most " + number(plan.worst_packets) + " packets left"))
-  const branches = element("div", undefined, "branches")
-  for (const branch of plan.branches) {
-    const line = element("div")
-    line.append(element("span", recordName(plan.first_record) + " → " + answer(branch.values)),
-      element("strong", branch.next_record ? "Then check " + recordName(branch.next_record) : "No further reduction"))
-    branches.append(line)
-  }
-  strategy.append(head, branches)
-}
 
 function explainCapacity(shipment) {
-  const { case: input, evidence } = state
+  const input = currentCase
+  const evidence = storedCase?.evidence || []
   if (shipment.possible_origins.length !== 1 || shipment.candidates?.length !== 2) return
   const alternate = shipment.candidates.find(id => id !== shipment.possible_origins[0])
   const run = input.runs.find(r => r.id === alternate)
@@ -337,74 +473,309 @@ function explainCapacity(shipment) {
     shipment.destination + " must have received " + shipment.possible_origins[0] + "."
 }
 
+
+function showWitnessCallout(row) {
+  const box = byId("witness-callout")
+  box.hidden = false
+  const incRuns = row.included_witness ? Object.keys(row.included_witness.affected_runs).join(", ") : "?"
+  const excRuns = row.excluded_witness ? Object.keys(row.excluded_witness.affected_runs).join(", ") : "?"
+  const incOrig = row.included_witness ? row.included_witness.origins[row.id] : "?"
+  const excOrig = row.excluded_witness ? row.excluded_witness.origins[row.id] : "?"
+  box.replaceChildren(
+    element("strong", `Why ${row.id} (${row.destination}, ${number(row.packets)} packets) remains in scope: `),
+    element("span", `Included when affected run(s) = [${incRuns}] and ${row.id} ships from ${incOrig}. Excluded only if affected run(s) = [${excRuns}] (${row.id} from ${excOrig}). Click a missing record to rule out one side.`)
+  )
+}
+
+function renderRanking() {
+  const container = byId("ranking")
+  container.replaceChildren()
+  byId("missing").textContent = result.ranking.length
+
+  byId("rank-priority").classList.toggle("active", rankMode === "priority")
+  byId("rank-scope").classList.toggle("active", rankMode === "worst_packets")
+
+  const adaptive = byId("adaptive-banner")
+  const resolved = result.distribution.every(s => s.exposure === "confirmed")
+  byId("records-title").firstChild.textContent = resolved ? "Scope confirmed" : "Missing records "
+  byId("missing").hidden = resolved
+  byId("rank-priority").parentElement.hidden = resolved
+  if (!resolved && result.two_step_plan && result.ranking.length > 1 && result.two_step_plan.worst_packets < result.ranking[0].worst_packets) {
+    const plan = result.two_step_plan
+    const branches = plan.branches.map(b => element("div", (b.values || ["Unreadable"]).join(" + ") +
+      " → " + (b.next_record ? recordDisplayName(b.next_record) : "No further guaranteed reduction")))
+    adaptive.hidden = false
+    adaptive.replaceChildren(
+      element("strong", "Two-record plan · At most " + number(plan.worst_packets) + " left"),
+      element("div", "Start with " + recordDisplayName(plan.first_record)), ...branches
+    )
+  } else {
+    adaptive.hidden = true
+  }
+
+  if (resolved || !result.ranking.length) {
+    container.append(element("p", resolved ? "All feasible histories agree on the affected shipments." : "No records remain. Keep all possible shipments in scope.", "message"))
+    const explanation = result.distribution.map(explainCapacity).find(Boolean)
+    if (explanation) container.append(element("p", explanation, "inference"))
+    return
+  }
+
+  const top = result.ranking[0]
+  if (top.guaranteed_reduction === 0) {
+    container.append(element("p", "No single record guarantees a smaller scope.", "message"))
+  }
+
+  const other = element("details", undefined, "alternatives")
+  other.append(element("summary", "Other records (" + (result.ranking.length - 1) + ")"))
+  result.ranking.forEach((record, index) => {
+    const isBest = index === 0 && (record.guaranteed_reduction > 0 || result.two_step_plan)
+    const panel = element("div", undefined, isBest ? "record best" : "record")
+    const topRow = element("div", undefined, "record-top")
+    if (isBest) topRow.append(element("span", "Retrieve first", "eyebrow"))
+    else topRow.append(element("span", `#${index + 1} candidate`, "record-sub"))
+    const effortCls = record.retrieval_time_min <= 8 ? "effort-pill fast" : (record.retrieval_time_min >= 30 ? "effort-pill slow" : "effort-pill")
+    topRow.append(element("span", `${record.retrieval_time_min} min retrieval`, effortCls))
+    panel.append(topRow)
+
+    panel.append(element("h3", record.label || recordDisplayName(record.record)))
+    if (rankMode === "priority") {
+      panel.append(element("strong", `${number(record.priority_score)} pkts/min`))
+      panel.append(element("p", `−${number(record.guaranteed_reduction)} packets guaranteed · At most ${number(record.worst_packets)} left`, "record-sub"))
+    } else {
+      panel.append(element("strong", `−${number(record.guaranteed_reduction)} packets`))
+      panel.append(element("p", `At most ${number(record.worst_packets)} left · ${number(record.priority_score)} pkts/min`, "record-sub"))
+    }
+
+    const details = element("details")
+    details.append(element("summary", `View ${record.outcomes.length} possible outcome(s)`))
+    for (const outcome of record.outcomes) {
+      const label = outcome.values ? outcome.values.join(" + ") : "Unreadable / missing"
+      details.append(element("div", `${label} → ${number(outcome.packets)} packets left`))
+    }
+    panel.append(details, button((offline ? "Reveal " : "Scan ") + (record.label || recordDisplayName(record.record)), isBest ? "primary" : "outline", () => openRecord(record)))
+    if (index === 0) container.append(panel)
+    else other.append(panel)
+  })
+  if (result.ranking.length > 1) container.append(other)
+}
+
+function renderFlowGraph() {
+  const wrap = byId("flow-graph-wrap")
+  wrap.replaceChildren()
+  const histories = result.competing_histories || []
+  if (!histories.length) return
+  if (histories.length === 1) historyView = "both"
+
+  const histA = histories[0]
+  const histB = histories[1] || null
+  const showA = historyView === "both" || historyView === "a"
+  const showB = histB && (historyView === "both" || historyView === "b")
+
+  const legend = element("div", undefined, "flow-legend")
+  const itemA = element("span", undefined, "legend-item")
+  itemA.append(element("span", undefined, "legend-dot dot-a"), element("span", "History A path"))
+  legend.append(itemA)
+  if (histB) {
+    const itemB = element("span", undefined, "legend-item")
+    itemB.append(element("span", undefined, "legend-dot dot-b"), element("span", "History B path"))
+    const itemS = element("span", undefined, "legend-item")
+    itemS.append(element("span", undefined, "legend-dot dot-shared"), element("span", "Shared by A & B"))
+    legend.append(itemB, itemS)
+  }
+  wrap.append(legend)
+
+  const runs = currentCase.runs
+  const ships = currentCase.shipments
+  const rowCount = Math.max(runs.length, ships.length, 3)
+  const height = Math.max(220, rowCount * 52 + 54)
+  const width = 820
+  const svg = svgEl("svg", { class: "flow-svg", viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": "Competing histories flow graph" })
+
+  // Column titles
+  svg.append(
+    svgEl("text", { x: 24, y: 22, fill: "#566b65", "font-size": 11, "font-weight": 700 }, "INGREDIENT BATCH"),
+    svgEl("text", { x: 280, y: 22, fill: "#566b65", "font-size": 11, "font-weight": 700 }, "MIXER / PRODUCTION RUN"),
+    svgEl("text", { x: 575, y: 22, fill: "#566b65", "font-size": 11, "font-weight": 700 }, "OUTBOUND SHIPMENT & CITY")
+  )
+
+  const aRuns = new Set(showA ? Object.keys(histA.affected_runs) : [])
+  const bRuns = new Set(showB ? Object.keys(histB.affected_runs) : [])
+  const aShip = new Set(showA ? histA.exposed_shipments : [])
+  const bShip = new Set(showB ? histB.exposed_shipments : [])
+
+  const batchPos = { x: 185, y: height / 2 + 8 }
+  const runPos = new Map()
+  runs.forEach((r, idx) => {
+    const step = (height - 56) / runs.length
+    runPos.set(r.id, { x: 280, y: 42 + step * idx + step / 2 })
+  })
+  const shipPos = new Map()
+  ships.forEach((s, idx) => {
+    const step = (height - 56) / ships.length
+    shipPos.set(s.id, { x: 575, y: 42 + step * idx + step / 2 })
+  })
+
+  function edgeColor(inA, inB) {
+    if (inA && inB) return "#1d4e89"
+    if (inA) return "#08745f"
+    if (inB) return "#c4711b"
+    return "#dce5e1"
+  }
+
+  function drawCurve(x1, y1, x2, y2, color, active) {
+    const mx = (x1 + x2) / 2
+    svg.append(svgEl("path", {
+      d: `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`,
+      fill: "none",
+      stroke: color,
+      "stroke-width": active ? 3 : 1.4,
+      "stroke-dasharray": active ? undefined : "4 4",
+      opacity: active ? 0.92 : 0.65
+    }))
+  }
+
+  // Batch -> Run edges
+  for (const r of runs) {
+    const pos = runPos.get(r.id)
+    const inA = aRuns.has(r.id)
+    const inB = bRuns.has(r.id)
+    drawCurve(batchPos.x, batchPos.y, pos.x, pos.y, edgeColor(inA, inB), inA || inB)
+  }
+
+  // Run -> Shipment edges
+  for (const s of ships) {
+    const sp = shipPos.get(s.id)
+    const cands = s.candidates || runs.map(r => r.id)
+    for (const rid of cands) {
+      const rp = runPos.get(rid)
+      const inA = showA && histA.origins[s.id] === rid && aRuns.has(rid)
+      const inB = showB && histB.origins[s.id] === rid && bRuns.has(rid)
+      drawCurve(rp.x + 210, rp.y, sp.x, sp.y, edgeColor(inA, inB), inA || inB)
+    }
+  }
+
+  // Batch node
+  svg.append(
+    svgEl("rect", { x: 20, y: batchPos.y - 26, width: 165, height: 52, rx: 10, fill: "#103b34" }),
+    svgEl("text", { x: 32, y: batchPos.y - 5, fill: "#99ebce", "font-size": 11, "font-weight": 700 }, `LOT ${currentCase.lot}`),
+    svgEl("text", { x: 32, y: batchPos.y + 13, fill: "white", "font-size": 12.5, "font-weight": 600 }, currentCase.ingredient.slice(0, 20))
+  )
+
+  // Run nodes
+  for (const r of runs) {
+    const pos = runPos.get(r.id)
+    const inA = aRuns.has(r.id)
+    const inB = bRuns.has(r.id)
+    const active = inA || inB
+    const stroke = edgeColor(inA, inB)
+    const fill = active ? (inA && inB ? "#eef4fc" : (inA ? "#e9f7f1" : "#fdf5ea")) : "#f8faf9"
+    const label = r.mixer_id ? `${r.id} · ${r.shift} · ${r.mixer_id}` : `${r.id} · ${r.shift}`
+    svg.append(
+      svgEl("rect", { x: pos.x, y: pos.y - 19, width: 210, height: 38, rx: 8, fill, stroke, "stroke-width": active ? 2 : 1 }),
+      svgEl("text", { x: pos.x + 12, y: pos.y - 2, fill: "#123c36", "font-size": 12.5, "font-weight": 700 }, label),
+      svgEl("text", { x: pos.x + 12, y: pos.y + 13, fill: "#566b65", "font-size": 11 }, `Finished lot ${r.lot}`)
+    )
+  }
+
+  // Shipment nodes
+  for (const s of ships) {
+    const pos = shipPos.get(s.id)
+    const inA = aShip.has(s.id)
+    const inB = bShip.has(s.id)
+    const active = inA || inB
+    const stroke = edgeColor(inA, inB)
+    const fill = active ? (inA && inB ? "#eef4fc" : (inA ? "#e9f7f1" : "#fdf5ea")) : "#f8faf9"
+    svg.append(
+      svgEl("rect", { x: pos.x, y: pos.y - 19, width: 222, height: 38, rx: 8, fill, stroke, "stroke-width": active ? 2 : 1 }),
+      svgEl("text", { x: pos.x + 12, y: pos.y - 2, fill: "#123c36", "font-size": 12.5, "font-weight": 700 }, `${s.id} · ${s.destination}`),
+      svgEl("text", { x: pos.x + 12, y: pos.y + 13, fill: "#566b65", "font-size": 11 }, `${number(s.packets)} packets${active ? " · IN PATH" : ""}`)
+    )
+  }
+
+  wrap.append(svg)
+}
+
 function renderPaths() {
-  const { case: input, result } = state
-  const box = byId("paths")
-  box.replaceChildren()
-  const histories = focusShipment
-    ? [focusShipment.included_witness, focusShipment.excluded_witness].filter(Boolean)
-    : offline ? [result.histories[comparison], result.histories[(comparison + 1) % result.history_count]] : result.histories
-  if (!focusShipment && offline && result.history_count === 1) histories.pop()
-  const agreement = histories.length === 2 && histories[0].exposed_shipments.join() === histories[1].exposed_shipments.join()
-  byId("route-title").textContent = focusShipment ? "Why " + focusShipment.destination + " is in scope"
-    : histories.length === 1 ? "Identified route" : agreement ? "Two histories, same exposure" : "Competing histories"
-  byId("next").hidden = !focusShipment && result.history_count < 3
-  byId("next").textContent = focusShipment ? "All histories" : "Next comparison →"
+  const histories = result.competing_histories || []
+  const paths = byId("paths")
+  paths.replaceChildren()
+  const agreement = histories.length > 1 && histories[0].exposed_shipments.join() === histories[1].exposed_shipments.join()
+  byId("route-title").textContent = result.history_count === 1 ? "Identified route"
+    : agreement ? "Two histories, same exposure" : "Competing histories"
+  byId("next").hidden = result.history_count < 3
+  byId("view-b").disabled = histories.length < 2
+
+  const runsMap = new Map(currentCase.runs.map(r => [r.id, r]))
+  const shipsMap = new Map(currentCase.shipments.map(s => [s.id, s]))
+
   histories.forEach((history, index) => {
-    const group = element("div", undefined, "path")
-    const title = focusShipment ? (index ? "Without exposure" : "With exposure") : "History " + (index ? "B" : "A")
-    group.append(element("h3", title))
-    for (const id of history.exposed_shipments) {
-      const shipment = input.shipments.find(s => s.id === id)
-      const run = input.runs.find(r => r.id === history.origins[id])
+    const isB = index === 1
+    if (historyView === "a" && isB) return
+    if (historyView === "b" && !isB) return
+    const group = element("div", undefined, isB ? "path path-b" : "path")
+    const cities = history.exposed_shipments.map(sid => shipsMap.get(sid).destination).join(", ")
+    group.append(element("h3", `${history.label || ("History " + (isB ? "B" : "A"))} → ${cities || "No exposed shipments"}`))
+    for (const sid of history.exposed_shipments) {
+      const s = shipsMap.get(sid)
+      const rid = history.origins[sid]
+      const r = runsMap.get(rid)
       const route = element("div", undefined, "route")
-      for (const step of [input.lot, run.id, run.lot, id, shipment.destination]) route.append(element("span", step))
+      const stops = [
+        currentCase.lot,
+        r.mixer_id ? `${r.id} (${r.mixer_id} · ${r.shift})` : `${r.id} · ${r.shift}`,
+        r.lot,
+        `${s.id} · ${s.destination} (${number(s.packets)})`
+      ]
+      for (const stop of stops) route.append(element("span", stop))
       group.append(route)
     }
-    if (!history.exposed_shipments.length) group.append(element("p", "No shipments exposed in this history."))
     if (agreement) {
-      const other = input.shipments.filter(s => !history.exposed_shipments.includes(s.id))
-      group.append(element("p", other.map(s => s.id + " from " + history.origins[s.id]).join(" · ")))
+      const remaining = currentCase.shipments.filter(s => !history.exposed_shipments.includes(s.id))
+      group.append(element("p", remaining.map(s => s.id + " from " + history.origins[s.id]).join(" · ")))
     }
-    if (focusShipment) {
-      const origin = history.origins[focusShipment.id]
-      group.append(element("p", focusShipment.id + " shipped from " + origin + " · " +
-        (history.exposed_shipments.includes(focusShipment.id) ? "Lot present" : "Lot absent")))
-    }
-    box.append(group)
+    paths.append(group)
   })
 }
 
 function renderLog() {
-  const box = byId("timeline")
-  box.replaceChildren()
-  if (!state.events.length) box.append(element("p", "No evidence recorded yet.", "message"))
-  for (const event of state.events) {
-    const row = element("div", undefined, "log-row")
-    const name = event.action === "undo" ? "Entry undone" : recordName(event.entry.record)
-    row.append(element("h3", name))
-    if (event.entry) row.append(element("span", answer(event.entry.values)))
-    if (event.source) {
-      const source = element("details")
-      source.append(element("summary", event.source.engine + " · Reviewed"),
-        element("p", event.source.fields.join(" · ")), element("small", "SHA-256 " + event.source.sha256))
-      row.append(source)
-    }
-    row.append(element("small", new Date(event.time).toLocaleString("en-IN")))
-    box.append(row)
+  const log = byId("timeline")
+  log.replaceChildren()
+  if (!evidence.length) {
+    log.append(element("p", "No records entered yet. Reveal a record or upload scanned paperwork from the Investigation tab.", "message"))
+    return
   }
-  if (state.evidence.length) box.append(button("Undo latest entry", "outline", () => runAction(async () => {
-    const updated = offline ? localSnapshot(state.case, state.events.slice(0, -1))
-      : await requestCase("/api/cases/" + state.id + "/undo", { revision: state.revision })
-    accept(updated)
-  })))
+  evidence.forEach((entry, index) => {
+    const row = element("div", undefined, "log-row")
+    const valText = entry.values ? entry.values.join(" + ") : "Marked illegible / missing (all histories preserved)"
+    row.append(element("h3", recordDisplayName(entry.type)), element("span", valText))
+    const source = storedCase?.events.find(e => e.entry?.record === entry.type && e.entry?.revision === storedCase.evidence[index].revision)?.source
+    if (source) {
+      const details = element("details")
+      details.append(element("summary", source.engine + " · Reviewed"),
+        element("p", source.fields.join(" · ")), element("small", "SHA-256 " + source.sha256))
+      row.append(details)
+    }
+    if (index === evidence.length - 1) {
+      row.append(button("Undo entry", "outline", () => runAction(async () => {
+        if (offline) {
+          evidence.pop()
+          render()
+        } else {
+          const updated = await requestJson(`/api/cases/${storedCase.id}/undo?rank_by=${rankMode}`, { revision: storedCase.revision })
+          acceptCase(updated)
+        }
+      })))
+    }
+    log.append(row)
+  })
 }
 
-function openRecord(record) {
+function openRecord(item) {
+  const record = item.record
   activeRecord = record
-  if (offline) return openManual()
+  if (offline) return openManual(item)
   draft = null
-  byId("scan-title").textContent = recordName(record)
+  byId("scan-title").textContent = recordDisplayName(record)
   byId("scan-instructions").textContent = record === "mixer" ? "Find the lot and every run that used it."
     : record === "shift" ? "Find the lot and every shift that used it."
       : "Find the dispatch ID and its source run."
@@ -417,7 +788,7 @@ function openRecord(record) {
   const samples = byId("samples")
   samples.replaceChildren()
   const file = record.startsWith("dispatch:") ? record.slice(9) : record
-  if (isDemo && ["mixer", "shift", "D1", "D3"].includes(file)) {
+  if (currentCase.scenario_id === "scan-s17" && ["mixer", "shift", "D1", "D3"].includes(file)) {
     samples.append(button("Scan demo sheet", "primary", () => scanImage("/examples/" + file + ".jpg")))
     if (file === "mixer") samples.append(button("Try wrong lot", "plain", () => scanImage("/examples/other.jpg")))
   }
@@ -430,15 +801,15 @@ async function scanImage(input) {
     byId("approve").hidden = true
     byId("scan-status").textContent = "Reading the sheet with RapidOCR…"
     byId("scan-view").hidden = true
-    const blob = typeof input === "string" ? await requestCase(input, null, true) : input
+    const blob = typeof input === "string" ? await requestJson(input, null, true) : input
     if (picture) URL.revokeObjectURL(picture)
     picture = URL.createObjectURL(blob)
     byId("photo-img").src = picture
     const form = new FormData()
     form.append("record", activeRecord)
-    form.append("revision", state.revision)
+    form.append("revision", storedCase.revision)
     form.append("image", blob, "record.jpg")
-    const data = await requestCase("/api/cases/" + state.id + "/scan", form)
+    const data = await requestJson("/api/cases/" + storedCase.id + "/scan", form)
     const photo = byId("photo")
     photo.querySelectorAll(".box").forEach(node => node.remove())
     const reading = byId("reading")
@@ -454,7 +825,7 @@ async function scanImage(input) {
     byId("scan-view").hidden = false
     byId("upload-options").hidden = true
     byId("scan-status").textContent = impact(data.preview)
-    draft = { record: activeRecord, values: data.values, revision: state.revision, receipt: data.receipt }
+    draft = { record: activeRecord, values: data.values, revision: storedCase.revision, receipt: data.receipt }
     byId("approve").hidden = false
   }, "scan-error").finally(() => {
     if (!draft) byId("scan-status").textContent = ""
@@ -462,179 +833,640 @@ async function scanImage(input) {
 }
 
 function impact(preview) {
-  const removed = state.result.packets_in_scope - preview.packets_in_scope
+  const removed = result.packets_in_scope - preview.packets_in_scope
   const destinations = preview.distribution.map(s => s.destination).join(", ")
   return number(removed) + " packets would leave scope. " + number(preview.packets_in_scope) +
     " would remain" + (destinations ? " in " + destinations : "") + "."
 }
 
-function openManual() {
-  byId("scan-dialog").close()
-  byId("record-title").textContent = recordName(activeRecord)
-  const shift = activeRecord === "shift"
-  const dispatch = activeRecord.startsWith("dispatch:")
-  byId("instructions").textContent = dispatch ? "Select the source run for this shipment."
-    : "Select every " + (shift ? "shift" : "run") + " listed for " + state.case.lot + " in the complete log."
-  byId("error").textContent = ""
-  byId("preview-result").textContent = ""
-  byId("preview").hidden = byId("unreadable").hidden = offline
-  const shipment = dispatch && state.case.shipments.find(s => s.id === activeRecord.slice(9))
-  const choices = shift ? [...new Set(state.case.runs.map(run => run.shift))].sort()
-    : shipment?.candidates || state.case.runs.map(run => run.id)
-  byId("options").replaceChildren(...choices.map(value => {
-    const label = element("label")
-    const input = element("input")
-    input.type = dispatch ? "radio" : "checkbox"
-    input.name = "selection"
-    input.value = value
-    label.append(input, value)
-    return label
-  }))
-  byId("record-dialog").showModal()
-}
-
-function selection() {
-  const values = Array.from(document.querySelectorAll("#options input:checked"), input => input.value)
-  return { record: activeRecord, revision: state.revision, values }
-}
-
-async function apply(entry, dialog) {
-  const updated = offline ? localSnapshot(state.case, [...state.events, {
-    action: "apply", entry, time: new Date().toISOString()
-  }]) : await requestCase("/api/cases/" + state.id + "/evidence", entry)
-  accept(updated)
-  byId(dialog).close()
-}
 
 byId("image").onchange = event => {
   if (event.target.files[0]) scanImage(event.target.files[0])
 }
-byId("manual").onclick = openManual
-byId("approve").onclick = () => runAction(() => apply(draft, "scan-dialog"), "scan-error")
+byId("manual").onclick = () => {
+  byId("scan-dialog").close()
+  openManual({record: activeRecord})
+}
+byId("approve").onclick = () => runAction(async () => {
+  const data = await requestJson("/api/cases/" + storedCase.id + "/evidence?rank_by=" + rankMode, draft)
+  acceptCase(data)
+  byId("scan-dialog").close()
+}, "scan-error")
+
+function openManual(record) {
+  activeRecord = record.record
+  byId("record-title").textContent = record.label || recordDisplayName(activeRecord)
+  const isDispatch = activeRecord.startsWith("dispatch:")
+  if (isDispatch) {
+    const sid = activeRecord.slice(9)
+    const ship = currentCase.shipments.find(s => s.id === sid)
+    byId("instructions").textContent = `Select the production run that supplied shipment ${sid} (${ship ? ship.destination : ""}).`
+    const candidates = (ship && ship.candidates) || currentCase.runs.map(r => r.id)
+    byId("options").replaceChildren(...candidates.map(cid => {
+      const r = currentCase.runs.find(x => x.id === cid)
+      const label = element("label")
+      const input = element("input")
+      input.type = "radio"
+      input.name = "dispatch-choice"
+      input.value = cid
+      label.append(input, r ? `${r.id} · ${r.shift} · Lot ${r.lot}` : cid)
+      return label
+    }))
+  } else if (activeRecord === "mixer") {
+    byId("instructions").textContent = `Select every run listed for ${currentCase.lot} in the mixer log.`
+    byId("options").replaceChildren(...currentCase.runs.map(run => {
+      const label = element("label")
+      const input = element("input")
+      input.type = "checkbox"
+      input.value = run.id
+      label.append(input, `${run.id} · ${run.shift}${run.mixer_id ? " · " + run.mixer_id : ""} (Lot ${run.lot})`)
+      return label
+    }))
+  } else {
+    byId("instructions").textContent = `Select every shift listed for ${currentCase.lot} in the shift register.`
+    const shifts = [...new Set(currentCase.runs.map(r => r.shift))]
+    byId("options").replaceChildren(...shifts.map(sh => {
+      const label = element("label")
+      const input = element("input")
+      input.type = "checkbox"
+      input.value = sh
+      label.append(input, sh)
+      return label
+    }))
+  }
+  byId("mark-unreadable").checked = false
+  byId("options").style.opacity = "1"
+  byId("error").textContent = ""
+  byId("preview-result").textContent = ""
+  byId("preview").hidden = offline
+  byId("record-dialog").showModal()
+}
+
+function selectedValues() {
+  if (byId("mark-unreadable").checked) return null
+  return Array.from(document.querySelectorAll("#options input:checked"), input => input.value)
+}
+
+byId("mark-unreadable").onchange = () => {
+  const unreadable = byId("mark-unreadable").checked
+  for (const inp of document.querySelectorAll("#options input")) inp.disabled = unreadable
+  byId("options").style.opacity = unreadable ? "0.45" : "1"
+  byId("preview-result").textContent = ""
+  byId("error").textContent = ""
+}
+
 byId("options").onchange = () => {
   byId("preview-result").textContent = ""
   byId("error").textContent = ""
 }
+
 byId("preview").onclick = () => runAction(async () => {
-  const entry = selection()
-  const data = await requestCase("/api/cases/" + state.id + "/preview", entry)
-  if (JSON.stringify(entry) === JSON.stringify(selection())) byId("preview-result").textContent = impact(data.result)
+  const values = selectedValues()
+  if (values !== null && !values.length) throw new Error("Select at least one value, or mark the document illegible.")
+  const data = await requestJson(`/api/cases/${storedCase.id}/preview?rank_by=${rankMode}`, {
+    revision: storedCase.revision, record: activeRecord, values
+  })
+  const reduction = result.packets_in_scope - data.result.packets_in_scope
+  byId("preview-result").textContent = `${number(data.result.packets_in_scope)} packets would remain in scope. ${number(reduction)} would be ruled out.`
 }, "error")
-byId("unreadable").onclick = () => runAction(() => apply({ ...selection(), values: null }, "record-dialog"), "error")
+
 byId("record-form").onsubmit = event => {
   event.preventDefault()
-  runAction(() => apply(selection(), "record-dialog"), "error")
+  const values = selectedValues()
+  runAction(async () => {
+    if (values !== null && !values.length) throw new Error("Select at least one value, or mark the document illegible.")
+    if (offline) {
+      const entry = { type: activeRecord, values }
+      if (values !== null) solve(offlineConvertCase(currentCase).runs, currentCase.affected_count || 1, [...evidence, entry])
+      evidence.push(entry)
+      render()
+    } else {
+      const updated = await requestJson(`/api/cases/${storedCase.id}/evidence?rank_by=${rankMode}`, {
+        revision: storedCase.revision, record: activeRecord, values
+      })
+      acceptCase(updated)
+    }
+    byId("record-dialog").close()
+  }, "error")
 }
 
-function parseCase(form) {
+function parseCsvRows(text) {
+  const lines = text.trim().split(/\r?\n/).filter(l => l.trim())
+  if (!lines.length) throw new Error("Empty CSV file.")
+  const firstCols = lines[0].split(",").map(s => s.trim().toLowerCase())
+  const hasHeader = firstCols[0] === "run_id" || firstCols[0] === "run"
+  const dataLines = hasHeader ? lines.slice(1) : lines
+  const runsMap = new Map()
+  const shipments = []
+  dataLines.forEach((line, idx) => {
+    const cols = line.split(",").map(s => s.trim())
+    if (cols.length < 5) throw new Error(`Row ${idx + 1}: expected at least 5 columns (run_id, shift, finished_lot, destination_city, packets).`)
+    const [runId, shift, lot, destination, pktStr, candidatesCol, shipIdCol, recipient, address, phone] = cols
+    const packets = Number(pktStr)
+    if (!runId || !shift || !lot || !destination || !Number.isInteger(packets) || packets < 1) {
+      throw new Error(`Row ${idx + 1}: invalid run or packet count.`)
+    }
+    if (!runsMap.has(runId)) runsMap.set(runId, { id: runId, shift, lot })
+    const candidates = candidatesCol ? candidatesCol.split(/[|;]/).map(s => s.trim()).filter(Boolean) : [runId]
+    for (const c of candidates) {
+      if (!runsMap.has(c) && c === runId) runsMap.set(c, { id: c, shift, lot })
+    }
+    shipments.push({
+      id: shipIdCol || `D${idx + 1}`,
+      destination,
+      packets,
+      candidates,
+      ...(recipient ? { recipient } : {}),
+      ...(address ? { address } : {}),
+      ...(phone ? { phone } : {})
+    })
+  })
+  return {
+    ingredient: byId("case-form").ingredient.value.trim() || "Ingredient",
+    lot: byId("case-form").lot.value.trim() || "LOT-01",
+    affected_count: Number(byId("case-form").count.value) || 1,
+    runs: [...runsMap.values()],
+    shipments
+  }
+}
+
+byId("case-file-input").onchange = async event => {
+  const file = event.target.files[0]
+  if (!file) return
+  runAction(async () => {
+    const text = await file.text()
+    let caseObj
+    if (file.name.toLowerCase().endsWith(".json")) {
+      const parsed = JSON.parse(text)
+      caseObj = parsed.case || parsed
+    } else {
+      caseObj = parseCsvRows(text)
+    }
+    await startCase(caseObj)
+    byId("case-dialog").close()
+    event.target.value = ""
+  }, "case-error")
+}
+
+function parseManualCaseForm(form) {
   const data = new FormData(form)
   const ingredient = data.get("ingredient").trim()
   const lot = data.get("lot").trim()
-  const affected_count = Number(data.get("count"))
+  const count = Number(data.get("count"))
   if (!ingredient || !lot) throw new Error("Enter the ingredient and lot ID.")
   const runs = new Map()
   const shipments = []
+  let idx = 0
   for (const [i, line] of data.get("data").trim().split(/\r?\n/).entries()) {
     if (!line.trim()) continue
-    const fields = line.split(",").map(value => value.trim())
-    const [id, shift, finished, destination, quantity] = fields
+    idx += 1
+    const fields = line.split(",").map(v => v.trim())
+    const [id, shift, finished, city, quantity] = fields
     const packets = Number(quantity)
-    if (fields.length !== 5 || fields.some(v => !v) || !/^\d+$/.test(quantity) || packets < 1 || !Number.isSafeInteger(packets)) {
-      throw new Error("Check line " + (i + 1) + ". Use five fields and a positive whole packet count.")
+    if (fields.length !== 5 || fields.some(v => !v) || !/^\d+$/.test(quantity) || packets < 1) {
+      throw new Error(`Check line ${i + 1}. Use five fields: Run, Shift, Finished lot, Destination, Packets.`)
     }
     if (!runs.has(id)) runs.set(id, { id, shift, lot: finished })
     const run = runs.get(id)
-    if (run.shift !== shift || run.lot !== finished) throw new Error("Check the shift and finished lot for " + id + ".")
-    shipments.push({ id: "D" + (shipments.length + 1), candidates: [id], destination, packets })
+    if (run.shift !== shift || run.lot !== finished) throw new Error(`Check shift and finished lot consistency for ${id}.`)
+    shipments.push({ id: `D${idx}`, destination: city, packets, candidates: [id] })
   }
-  return { ingredient, lot, affected_count, runs: [...runs.values()], shipments }
+  return { ingredient, lot, affected_count: count, runs: [...runs.values()], shipments }
+}
+
+async function startCase(caseDef) {
+  if (offline) {
+    if (caseDef.shipments.some(s => s.candidates?.length !== 1) || !caseDef.affected_count) {
+      throw new Error("Use the local server for cases with uncertain origins or quantities.")
+    }
+    currentCase = caseDef
+    evidence = []
+    comparison = 0
+    renderScenarioBar()
+    render()
+    switchTab("investigation")
+    return
+  }
+  const created = await requestJson(`/api/cases?rank_by=${rankMode}`, caseDef)
+  acceptCase(created)
+  switchTab("investigation")
 }
 
 byId("case-form").onsubmit = event => {
   event.preventDefault()
   runAction(async () => {
-    await start(parseCase(event.target))
+    await startCase(parseManualCaseForm(event.target))
     byId("case-dialog").close()
   }, "case-error")
 }
-byId("import-case").onchange = event => runAction(async () => {
-  const file = event.target.files[0]
-  if (!file) return
-  if (file.size > 128 * 1024) throw new Error("Use a case file under 128 KB.")
-  await start(JSON.parse(await file.text()))
-  byId("case-dialog").close()
-}, "case-error")
 
-byId("export").onclick = () => runAction(async () => {
-  if (!state) return
-  let blob
-  if (!offline) {
-    blob = await requestCase("/api/cases/" + state.id + "/distribution.csv", null, true)
-  } else {
-    const rows = [["Ingredient", "Ingredient lot", "Run", "Finished lot", "Destination", "Packets", "Exposure"]]
-    for (const row of state.result.distribution) {
-      const run = state.case.runs.find(r => r.id === row.possible_origins[0])
-      rows.push([state.case.ingredient, state.case.lot, run.id, run.lot, row.destination, row.packets, row.exposure])
-    }
-    const quote = value => {
-      const text = String(value)
-      const prefix = /^[=+@\-\t\r\n]/.test(text) ? "'" : ""
-      return '"' + prefix + text.replaceAll('"', '""') + '"'
-    }
-    blob = new Blob(["\ufeff", rows.map(row => row.map(quote).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8" })
+// Messy Paperwork Capture
+function openPaperworkModal() {
+  extractedPaperwork = null
+  byId("paperwork-file").value = ""
+  byId("paperwork-text").value = ""
+  byId("paperwork-preview-wrap").hidden = true
+  byId("paperwork-img-preview").hidden = true
+  byId("paperwork-error").textContent = ""
+  byId("paperwork-commit-btn").disabled = true
+  byId("paperwork-dialog").showModal()
+}
+
+function renderExtractedPaperwork(data) {
+  extractedPaperwork = data
+  byId("paperwork-preview-wrap").hidden = false
+  const card = byId("paperwork-extracted")
+  card.replaceChildren(
+    element("div", `Detected Document: ${recordDisplayName(data.record_type)} · Confidence: ${data.confidence.toUpperCase()}`),
+    element("div", `Lot / Batch Detected: ${data.detected_lot || "Not detected"} ${data.lot_matches_case === true ? "(Matches active lot)" : ""}`),
+    element("div", `Quantity Found: ${data.detected_quantity || "Not stated"}`),
+    element("div", data.raw_excerpt ? `Excerpt: "${data.raw_excerpt}"` : "No readable text detected — select confirmed values below.")
+  )
+
+  const optsWrap = byId("paperwork-verify-options")
+  optsWrap.replaceChildren(element("strong", "Human Verification Gate — Confirm exact values before updating CP-SAT:"))
+  const suggested = new Set(data.suggested_values || [])
+  const choices = data.record_type === "shift"
+    ? [...new Set(currentCase.runs.map(r => r.shift))]
+    : currentCase.runs.map(r => r.id)
+  for (const val of choices) {
+    const lbl = element("label")
+    const inp = element("input")
+    inp.type = data.record_type.startsWith("dispatch:") ? "radio" : "checkbox"
+    inp.name = "pw-val"
+    inp.value = val
+    inp.checked = suggested.has(val)
+    lbl.append(inp, val)
+    optsWrap.append(lbl)
   }
+  byId("paperwork-commit-btn").disabled = data.lot_matches_case === false
+  if (data.lot_matches_case === false) byId("paperwork-error").textContent = "The record references a different lot."
+}
+
+async function runPaperworkExtract(sampleKind = null) {
+  if (offline) throw new Error("Run python server.py to enable PDF/photo extraction.")
+  const file = byId("paperwork-file").files[0]
+  const textVal = byId("paperwork-text").value.trim()
+  if (file && file.type.startsWith("image/")) {
+    const img = byId("paperwork-img-preview")
+    img.src = URL.createObjectURL(file)
+    img.hidden = false
+  } else {
+    byId("paperwork-img-preview").hidden = true
+  }
+
+  let data
+  if (sampleKind) {
+    data = await requestJson("/api/paperwork/extract", { case: currentCase, sample: sampleKind })
+  } else if (file) {
+    const fd = new FormData()
+    fd.append("case", JSON.stringify(currentCase))
+    fd.append("file", file)
+    if (textVal) fd.append("text_override", textVal)
+    data = await requestJson("/api/paperwork/extract", fd)
+  } else if (textVal) {
+    data = await requestJson("/api/paperwork/extract", { case: currentCase, filename: "pasted-log.txt", text: textVal })
+  } else {
+    throw new Error("Select a file, paste text, or choose a sample scan.")
+  }
+  renderExtractedPaperwork(data)
+}
+
+byId("open-paperwork").onclick = openPaperworkModal
+byId("sample-mixer-pdf").onclick = () => runAction(() => runPaperworkExtract("mixer_pdf"), "paperwork-error")
+byId("sample-shift-scan").onclick = () => runAction(() => runPaperworkExtract("shift_scan"), "paperwork-error")
+byId("paperwork-extract-btn").onclick = () => runAction(() => runPaperworkExtract(null), "paperwork-error")
+
+byId("paperwork-form").onsubmit = event => {
+  event.preventDefault()
+  runAction(async () => {
+    if (extractedPaperwork?.lot_matches_case === false) throw new Error("The document references another lot.")
+    if (!extractedPaperwork) throw new Error("Extract fields first.")
+    const chosen = Array.from(document.querySelectorAll("#paperwork-verify-options input:checked"), i => i.value)
+    if (!chosen.length) throw new Error("Verify at least one value before applying.")
+    const updated = await requestJson(`/api/cases/${storedCase.id}/evidence?rank_by=${rankMode}`, {
+      revision: storedCase.revision,
+      record: extractedPaperwork.record_type,
+      values: chosen
+    })
+    acceptCase(updated)
+    byId("paperwork-dialog").close()
+  }, "paperwork-error")
+}
+
+// Targeted Recall Notice
+byId("open-notice").onclick = () => runAction(async () => {
+  if (offline) {
+    const lines = result.distribution.map(r => `[${r.exposure.toUpperCase()}] ${r.id} -> ${r.destination} (${number(r.packets)} packets)`)
+    latestNotice = {
+      notice_ref: `RL-${currentCase.lot}-LOCAL`,
+      packets_in_scope: result.packets_in_scope,
+      packets_spared: result.packets_spared || 0,
+      affected_cities: [...new Set(result.distribution.map(r => r.destination))],
+      missing_contact_shipments: [],
+      notice_text: `RECALL NOTICE: ${currentCase.ingredient} · Lot ${currentCase.lot}\n\n` + lines.join("\n")
+    }
+  } else {
+    latestNotice = await requestJson(`/api/cases/${storedCase.id}/notice`)
+  }
+  const summary = byId("notice-summary")
+  summary.replaceChildren(
+    element("span", `Ref: ${latestNotice.notice_ref}`, "notice-pill"),
+    element("span", `Recall Scope: ${number(latestNotice.packets_in_scope)} packets`, "notice-pill"),
+    element("span", `Safe Stock Spared: ${number(latestNotice.packets_spared)} packets`, "notice-pill"),
+    element("span", `Cities: ${latestNotice.affected_cities.join(", ")}`, "notice-pill")
+  )
+  byId("notice-text").textContent = latestNotice.notice_text
+  byId("notice-dialog").showModal()
+})
+
+byId("notice-copy").onclick = () => {
+  if (latestNotice) navigator.clipboard?.writeText(latestNotice.notice_text)
+}
+byId("notice-download").onclick = () => {
+  if (!latestNotice) return
+  downloadFile(new Blob([latestNotice.notice_text], { type: "text/plain;charset=utf-8" }), `${latestNotice.notice_ref}.txt`)
+}
+byId("notice-print").onclick = () => window.print()
+
+// Judge Adversarial Mode
+function renderAdversarial() {
+  const body = byId("adv-body")
+  body.replaceChildren()
+  if (!advState) return
+  const { caseObj, ev, res, adversarial, steps, chronoSteps, truthRevealed } = advState
+  const truthExposed = new Set(adversarial.ground_truth.exposed_shipments)
+  const currentIds = new Set(res.distribution.map(d => d.id))
+  const fnCount = [...truthExposed].filter(id => !currentIds.has(id)).length
+
+  const kpis = element("div", undefined, "adv-grid")
+  const c1 = element("div", undefined, fnCount === 0 ? "kpi-card safe" : "kpi-card")
+  c1.append(element("div", "Missed shipments", "kpi-label"), element("div", String(fnCount), "kpi-val"))
+  const c2 = element("div", undefined, "kpi-card")
+  c2.append(element("div", "Current Recall Scope", "kpi-label"), element("div", `${number(res.packets_in_scope)} packets`, "kpi-val"))
+  const c3 = element("div", undefined, "kpi-card")
+  c3.append(element("div", "Records Checked", "kpi-label"), element("div", `${steps.length} (${number(steps.reduce((s, x) => s + x.time, 0))} min)`, "kpi-val"))
+  const c4 = element("div", undefined, "kpi-card")
+  c4.append(element("div", "Hidden Records Left", "kpi-label"), element("div", String(res.ranking.length), "kpi-val"))
+  kpis.append(c1, c2, c3, c4)
+  body.append(kpis)
+
+  const controls = element("div", undefined, "adv-controls")
+  const topRec = res.ranking[0]
+  const canStep = res.packets_in_scope > adversarial.ground_truth.target_packets && topRec
+  const stepBtn = button(
+    canStep ? `Auto-Reveal Top Ranked: ${recordDisplayName(topRec.record)} (${topRec.retrieval_time_min} min)` : "Scope Minimized to Ground Truth",
+    "primary",
+    () => runAction(async () => {
+      if (!canStep) return
+      const rec = topRec.record
+      const ans = adversarial.masked_answers[rec]
+      const resp = await requestJson("/api/reveal", {
+        case: caseObj, evidence: ev, record: rec, values: ans, rank_by: rankMode
+      })
+      advState.ev = resp.evidence
+      advState.res = resp.result
+      advState.steps.push({
+        record: rec,
+        label: recordDisplayName(rec),
+        values: ans,
+        time: topRec.retrieval_time_min,
+        scopeAfter: resp.result.packets_in_scope,
+        solveMs: resp.solve_time_ms
+      })
+      renderAdversarial()
+    })
+  )
+  stepBtn.disabled = !canStep
+  const toggleBtn = button(truthRevealed ? "Mask Ground Truth" : "Reveal Ground Truth", "outline", () => {
+    advState.truthRevealed = !advState.truthRevealed
+    renderAdversarial()
+  })
+  controls.append(stepBtn, toggleBtn)
+  body.append(controls)
+
+  const secretBox = element("div", undefined, "sealed-box")
+  secretBox.append(element("strong", "Sealed Ground Truth (Unknown to Solver): "))
+  const secretSpan = element(
+    "span",
+    `Affected Runs = [${adversarial.ground_truth.affected_runs.join(", ")}] · Truly Exposed Shipments = [${adversarial.ground_truth.exposed_shipments.join(", ")}] (${number(adversarial.ground_truth.target_packets)} packets)`,
+    truthRevealed ? "blurred-secret revealed" : "blurred-secret"
+  )
+  secretBox.append(secretSpan)
+  body.append(secretBox)
+
+  if (steps.length) {
+    const table = element("table")
+    table.style.marginTop = "14px"
+    const thead = element("thead")
+    const hrow = element("tr")
+    for (const col of ["Step", "Record Pulled", "Revealed Answer", "Time (min)", "Remaining Scope", "CP-SAT (ms)"]) {
+      hrow.append(element("th", col))
+    }
+    thead.append(hrow)
+    const tbody = element("tbody")
+    steps.forEach((st, i) => {
+      const tr = element("tr")
+      const ansText = st.values ? st.values.join(" + ") : "Unreadable"
+      const cols = [String(i + 1), st.label, ansText, String(st.time), number(st.scopeAfter), `${st.solveMs} ms`]
+      cols.forEach(v => {
+        tr.append(element("td", v))
+      })
+      tbody.append(tr)
+    })
+    table.append(thead, tbody)
+    body.append(table)
+  }
+}
+
+byId("adv-start").onclick = () => runAction(async () => {
+  if (offline) throw new Error("Run python server.py to run Judge Adversarial Mode.")
+  const sel = byId("adv-scenario").value
+  const selected = scenarios.find(sc => sc.id === sel)
+  const payload = { case: selected?.case || currentCase }
+  const data = await requestJson("/api/adversarial/start", payload)
+  advState = {
+    caseObj: data.case,
+    ev: [],
+    res: data.result,
+    adversarial: data.adversarial,
+    steps: [],
+    truthRevealed: false
+  }
+  renderAdversarial()
+})
+
+// 50-Trial Benchmark
+function renderBenchmark(data) {
+  const body = byId("bench-body")
+  body.replaceChildren()
+
+  const kpis = element("div", undefined, "adv-grid")
+  const cards = [
+    ["Missed shipments in simulation", `${data.false_negatives} across ${data.trials} trials`, data.false_negatives === 0],
+    ["Records Saved vs Chronological", `${data.record_reduction_vs_chronological_pct}% fewer`, false],
+    ["Time Saved vs Chronological", `${data.time_saved_vs_chronological_pct}% faster`, false],
+    ["CP-SAT Recalculation Speed", `${data.avg_solve_ms} ms avg (${data.max_solve_ms} ms max)`, true]
+  ]
+  for (const [label, val, safe] of cards) {
+    const c = element("div", undefined, safe ? "kpi-card safe" : "kpi-card")
+    c.append(element("div", label, "kpi-label"), element("div", val, "kpi-val"))
+    kpis.append(c)
+  }
+  body.append(kpis)
+
+  // SVG bar chart comparing RecallLens vs Chronological vs Random
+  const chartWrap = element("div", undefined, "bench-chart")
+  chartWrap.append(element("h3", "Average records checked and retrieval minutes (" + data.trials + " trials)"))
+  const svg = svgEl("svg", { viewBox: "0 0 760 190", class: "flow-svg" })
+  const maxRec = Math.max(data.avg_records_chronological, data.avg_records_random, 1)
+  const bars = [
+    ["RecallLens (Minimax CP-SAT)", data.avg_records_recalllens, data.avg_time_recalllens_min, "#08745f", 38],
+    ["Random Document Lookup", data.avg_records_random, data.avg_time_random_min, "#d89034", 90],
+    ["Chronological Baseline", data.avg_records_chronological, data.avg_time_chronological_min, "#728a83", 142]
+  ]
+  for (const [name, recVal, minVal, color, y] of bars) {
+    const w = Math.max(12, Math.round((recVal / maxRec) * 320))
+    svg.append(
+      svgEl("text", { x: 10, y: y + 14, fill: "#123c36", "font-size": 12.5, "font-weight": 600 }, name),
+      svgEl("rect", { x: 245, y: y - 2, width: w, height: 22, rx: 5, fill: color }),
+      svgEl("text", { x: 255 + w, y: y + 13, fill: "#123c36", "font-size": 12, "font-weight": 700 }, `${recVal} records · ${minVal} min`)
+    )
+  }
+  chartWrap.append(svg)
+  body.append(chartWrap)
+
+  // Sample trials table
+  const scroll = element("div", undefined, "scroll")
+  const table = element("table")
+  const thead = element("thead")
+  const hrow = element("tr")
+  for (const col of ["Trial", "Runs", "RecallLens Records", "Chronological Records", "RecallLens Time", "Chrono Time", "False Negatives"]) {
+    hrow.append(element("th", col))
+  }
+  thead.append(hrow)
+  const tbody = element("tbody")
+  for (const row of data.sample_trials) {
+    const tr = element("tr")
+    for (const val of [
+      `#${row.trial}`, `${row.runs} runs`, String(row.recalllens_records),
+      String(row.chronological_records), `${row.recalllens_min} min`, `${row.chronological_min} min`, String(row.false_negatives)
+    ]) {
+      tr.append(element("td", val))
+    }
+    tbody.append(tr)
+  }
+  table.append(thead, tbody)
+  scroll.append(table)
+  body.append(scroll)
+}
+
+byId("bench-run").onclick = () => runAction(async () => {
+  if (offline) throw new Error("Run python server.py to execute the 50-trial OR-Tools CP-SAT benchmark.")
+  const trials = Number(byId("bench-trials").value) || 50
+  const seed = Number(byId("bench-seed").value) || 42
+  const data = await requestJson("/api/benchmark", { trials, seed })
+  renderBenchmark(data)
+})
+
+function downloadFile(blob, filename) {
   const link = element("a")
   link.href = URL.createObjectURL(blob)
-  link.download = "recall-lens-distribution.csv"
+  link.download = filename
   link.click()
   setTimeout(() => URL.revokeObjectURL(link.href), 1000)
-})
+}
 
-byId("investigation").onclick = () => showLog(false)
-byId("evidence").onclick = () => showLog(true)
-byId("next").onclick = () => runAction(async () => {
-  if (focusShipment) {
-    focusShipment = null
-    renderPaths()
+byId("export").onclick = () => runAction(async () => {
+  if (!offline && storedCase) {
+    downloadFile(await requestJson(`/api/cases/${storedCase.id}/distribution.csv`, null, true), "recall-lens-distribution.csv")
     return
   }
-  const next = (comparison + 1) % state.result.history_count
-  if (!offline) accept(await requestCase("/api/cases/" + state.id + "?offset=" + next))
-  comparison = next
-  renderPaths()
+  const rows = [["Ingredient", "Ingredient lot", "Shipment", "Source runs", "Destination", "Packets", "Exposure"]]
+  for (const row of result.distribution) {
+    rows.push([currentCase.ingredient, currentCase.lot, row.id, row.possible_origins.join(" | "), row.destination, row.packets, row.exposure])
+  }
+  const csv = rows.map(r => r.map(v => '"' + String(v).replaceAll('"', '""') + '"').join(",")).join("\r\n")
+  downloadFile(new Blob(["\ufeff", csv], { type: "text/csv;charset=utf-8" }), "recall-lens-distribution.csv")
 })
+
+// Navigation & Toggles
+byId("investigation").onclick = () => switchTab("investigation")
+byId("evidence").onclick = () => switchTab("evidence")
+byId("adversarial-tab").onclick = () => switchTab("adversarial")
+byId("benchmark-tab").onclick = () => switchTab("benchmark")
+
+byId("rank-priority").onclick = () => runAction(async () => {
+  rankMode = "priority"
+  if (!offline && storedCase) {
+    acceptCase(await requestJson(`/api/cases/${storedCase.id}?offset=${comparison}&rank_by=${rankMode}`))
+  } else render()
+})
+byId("rank-scope").onclick = () => runAction(async () => {
+  rankMode = "worst_packets"
+  if (!offline && storedCase) {
+    acceptCase(await requestJson(`/api/cases/${storedCase.id}?offset=${comparison}&rank_by=${rankMode}`))
+  } else render()
+})
+
+byId("view-both").onclick = () => { historyView = "both"; syncHistoryButtons(); renderFlowGraph(); renderPaths() }
+byId("view-a").onclick = () => { historyView = "a"; syncHistoryButtons(); renderFlowGraph(); renderPaths() }
+byId("view-b").onclick = () => { historyView = "b"; syncHistoryButtons(); renderFlowGraph(); renderPaths() }
+function syncHistoryButtons() {
+  byId("view-both").classList.toggle("active", historyView === "both")
+  byId("view-a").classList.toggle("active", historyView === "a")
+  byId("view-b").classList.toggle("active", historyView === "b")
+}
+
+byId("next").onclick = () => runAction(async () => {
+  comparison = (comparison + 1) % result.history_count
+  if (!offline && storedCase) {
+    acceptCase(await requestJson(`/api/cases/${storedCase.id}?offset=${comparison}&rank_by=${rankMode}`))
+  } else {
+    render()
+  }
+})
+
 byId("new").onclick = () => {
   byId("case-error").textContent = ""
-  byId("import-case").value = ""
   byId("case-dialog").showModal()
 }
-byId("library").hidden = byId("import-label").hidden = offline
+byId("library").hidden = offline
 byId("library").onclick = () => runAction(async () => {
-  const data = await requestCase("/api/cases")
+  const data = await requestJson("/api/cases")
   const box = byId("saved-cases")
   box.replaceChildren()
   for (const item of data.cases) {
     const label = item.ingredient + " · " + item.lot + " · " + new Date(item.created_at).toLocaleString("en-IN")
     box.append(button(label, "outline", () => runAction(async () => {
-      accept(await requestCase("/api/cases/" + item.id), false)
+      acceptCase(await requestJson("/api/cases/" + item.id))
       byId("case-library").close()
-      showLog(false)
+      switchTab("investigation")
     }, "library-error")))
   }
   byId("case-library").showModal()
 })
-byId("reset").onclick = startDemo
+
+byId("reset").onclick = () => runAction(() => startCase(scenarios[0].case))
 for (const cancel of document.querySelectorAll(".cancel")) cancel.onclick = () => cancel.closest("dialog").close()
+
+function clearSession() {
+  sessionStorage.removeItem("recallToken")
+  sessionStorage.removeItem("recallCase")
+}
+
 byId("sign-out").onclick = () => {
   clearSession()
   location.reload()
 }
+
 byId("login-form").onsubmit = event => {
   event.preventDefault()
   runAction(async () => {
     const credentials = Object.fromEntries(new FormData(event.target))
     const response = await fetch(auth.url + "/auth/v1/token?grant_type=password", {
-      method: "POST", redirect: "error",
+      method: "POST",
+      redirect: "error",
       headers: { apikey: auth.key, "Content-Type": "application/json" },
       body: JSON.stringify(credentials)
     })
@@ -648,8 +1480,22 @@ byId("login-form").onsubmit = event => {
 }
 
 runAction(async () => {
-  if (offline) return start(basic, true)
-  auth = (await requestCase("/api/config")).supabase
+  if (offline) {
+    renderScenarioBar()
+    return startCase(scenarios[0].case)
+  }
+  const [cfg, scData] = await Promise.all([
+    requestJson("/api/config"),
+    requestJson("/api/scenarios")
+  ])
+  const scanCase = await requestJson("/examples/ambiguous-dispatch.json")
+  scanCase.scenario_id = "scan-s17"
+  scenarios = [{
+    id: "scan-s17", name: "AI scan · S17", subtitle: "Two missing records",
+    description: "One kilogram of spice mix. Four shipments. Eight possible histories.",
+    case: scanCase
+  }, ...scData.scenarios]
+  auth = cfg.supabase
   if (auth) {
     accessToken = sessionStorage.getItem("recallToken")
     if (!accessToken) {
@@ -659,7 +1505,14 @@ runAction(async () => {
     }
     byId("sign-out").hidden = false
   }
-  const saved = JSON.parse(sessionStorage.getItem("recallCase"))
-  if (!saved) return start(await requestCase("/examples/ambiguous-dispatch.json"), true)
-  accept(await requestCase("/api/cases/" + saved.id), saved.demo)
+  renderScenarioBar()
+  const saved = JSON.parse(sessionStorage.getItem("recallCase") || "null")
+  if (!saved) return startCase(scenarios[0].case)
+  try {
+    const data = await requestJson(`/api/cases/${saved.id}?rank_by=${rankMode}`)
+    acceptCase(data)
+  } catch (error) {
+    if (error.message !== "Unknown investigation") throw error
+    return startCase(scenarios[0].case)
+  }
 })

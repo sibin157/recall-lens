@@ -29,13 +29,20 @@ Run the checks with `python -m unittest discover -s tests -v`. Install `pgserver
 
 The [default case](examples/ambiguous-dispatch.json) starts with 10,000 packets and eight feasible histories. It tracks one kilogram of spice lot S17. The two morning shipments could have come from either morning run. The afternoon shipments have the same ambiguity.
 
-1. Choose **Scan mixer log → Try wrong lot**. The model reads S99 and the server rejects the mismatch.
+1. Choose **AI scan · S17**, then **Scan Mixer log → Try wrong lot**. The model reads S99 and the server rejects the mismatch.
 2. Choose **Scan demo sheet**. RapidOCR reads S17 and R1. Check the highlighted fields and select **Verify and apply**. Kochi and Chennai remain in scope.
 3. Scan dispatch D1. The sheet identifies R2 as the source for Kochi. R2 only produced 2,500 packets, so it has no capacity left for Chennai. The solver identifies R1 as the source of Chennai's shipment.
 4. Verify the second sheet. Two histories still fit because the unrelated afternoon origins can swap. Both histories agree that the 2,500 packets sent to Chennai contain S17.
 5. Review the extracted fields in **Evidence log** and download the distribution list. Use **Reset demo** for a new investigation.
 
-Select a destination to see histories with and without exposure. The suggested second record changes if the mixer log reveals R3. Try that branch manually and scan the D3 demo sheet.
+Select a possible destination to see histories with and without exposure. The suggested second record changes if the mixer log reveals R3. Try that branch manually and scan the D3 demo sheet.
+
+## Other investigation modes
+
+- **Time-weighted** ranks documents by guaranteed reduction per minute of estimated retrieval time. **Raw scope** ranks by the smallest worst-case packet count. The mustard oil scenario shows why these can differ.
+- **Challenge** hides records in a synthetic case and compares the evolving distribution list with a planted history.
+- **Benchmark** runs seeded simulations against chronological and random document selection. Its results describe those synthetic trials.
+- **Paperwork** extracts candidate fields from photos, text and text-based PDFs for review. **Recall notice** prepares a draft for an investigator to check.
 
 ## Document recognition
 
