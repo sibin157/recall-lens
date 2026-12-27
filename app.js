@@ -89,6 +89,8 @@ let advState = null
 let latestNotice = null
 let extractedPaperwork = null
 let activeDiagnosis = null
+let draft = null
+let picture = null
 
 function element(tag, text, className) {
   const node = document.createElement(tag)
@@ -124,101 +126,98 @@ function recordDisplayName(record) {
 }
 
 function offlineConvertCase(rawCase) {
-  const runs = rawCase.runs.map(run => {
-    const dispatches = rawCase.shipments
-      .filter(s => (s.candidates || [rawCase.runs[0].id])[0] === run.id)
-      .map(s => ({ city: s.destination, packets: s.packets, id: s.id }))
-    return { ...run, dispatches, packets: dispatches.reduce((sum, d) => sum + d.packets, 0) }
+  const runs = rawCase.runs.map(r => {
+    const matching = rawCase.shipments.filter(s => (s.candidates || [r.id]).includes(r.id))
+    return {
+      id: r.id,
+      shift: r.shift,
+      finished: r.lot,
+      destination: matching.map(m => m.destination).join(" / ") || r.id,
+      packets: matching.reduce((sum, m) => sum + m.packets, 0)
+    }
   })
-  return { ingredient: rawCase.ingredient, lot: rawCase.lot, count: rawCase.affected_count || 1, runs }
+  return { runs, count: rawCase.affected_count || 1 }
 }
 
 function fromOfflineSolve(rawCase, ev) {
   const simple = offlineConvertCase(rawCase)
-  const solved = solve(simple.runs, simple.count, ev)
+  const solved = solve(simple.runs, simple.count, ev.filter(entry => entry.values))
   const totalAll = rawCase.shipments.reduce((s, sh) => s + sh.packets, 0)
-  const unitVal = Number(rawCase.packet_value_inr || 50)
+  const unitPrice = rawCase.packet_value_inr || 50
   const distribution = []
   const cleared = []
-  let confirmedRisk = 0
-  let possibleRisk = 0
-  for (const sh of rawCase.shipments) {
-    const cand = (sh.candidates || [rawCase.runs[0].id])[0]
-    const runObj = simple.runs.find(r => r.id === cand)
-    const count = solved.appearances.get(runObj) || 0
-    const val = sh.packets * (sh.unit_price_inr || unitVal)
-    if (count > 0) {
-      const exp = count === solved.histories.length ? "confirmed" : "possible"
-      if (exp === "confirmed") confirmedRisk += val
-      else possibleRisk += val
-      distribution.push({
-        ...sh, exposure: exp, possible_origins: [cand],
-        included_witness: { affected_runs: { [cand]: null }, origins: { [sh.id]: cand }, exposed_shipments: [sh.id] },
-        excluded_witness: null
-      })
-    } else {
-      cleared.push(sh)
+  let confInr = 0
+  let possInr = 0
+  for (const s of rawCase.shipments) {
+    const cands = s.candidates || [s.id]
+    const matches = solved.distribution.filter(row => cands.includes(row.id))
+    if (!matches.length) {
+      cleared.push({ id: s.id, destination: s.destination, packets: s.packets, finished_lots: [] })
+      continue
     }
+    const allConfirmed = matches.every(m => m.exposure === "confirmed")
+    const val = s.packets * (s.unit_price_inr || unitPrice)
+    if (allConfirmed) confInr += val
+    else possInr += val
+    distribution.push({
+      id: s.id,
+      destination: s.destination,
+      packets: s.packets,
+      recipient: s.recipient,
+      possible_origins: cands.filter(cid => matches.some(m => m.id === cid)),
+      exposure: allConfirmed ? "confirmed" : "possible",
+      included_witness: solved.histories[0] ? { affected_runs: Object.fromEntries(solved.histories[0].map(x => [x, 1])), origins: { [s.id]: cands[0] } } : null,
+      excluded_witness: solved.histories[1] ? { affected_runs: Object.fromEntries(solved.histories[1].map(x => [x, 1])), origins: { [s.id]: cands[0] } } : null
+    })
   }
-  const totalVal = rawCase.shipments.reduce((s, sh) => s + sh.packets * (sh.unit_price_inr || unitVal), 0)
-  const atRisk = confirmedRisk + possibleRisk
-  const sparedVal = totalVal - atRisk
+  const totalInr = rawCase.shipments.reduce((acc, s) => acc + s.packets * (s.unit_price_inr || unitPrice), 0)
+  const atRiskInr = confInr + possInr
+  const sparedInr = Math.max(0, totalInr - atRiskInr)
+  const histories = [solved.histories[0], solved.histories[Math.min(1, solved.histories.length - 1)]]
+    .filter(Boolean)
+    .slice(0, comparison === 0 ? 2 : 2)
+    .map((h, i) => ({
+      label: i === 0 ? "History A" : "History B",
+      affected_runs: Object.fromEntries(h.map(x => [x, 1])),
+      contaminated_runs: [...h],
+      origins: Object.fromEntries(rawCase.shipments.map(s => [s.id, (s.candidates || [h[0]])[0]])),
+      exposed_shipments: rawCase.shipments.filter(s => (s.candidates || []).some(c => h.includes(c))).map(s => s.id)
+    }))
+  const times = rawCase.retrieval_times || {}
   const ranking = solved.ranking.map(r => {
-    const t = (rawCase.retrieval_times && rawCase.retrieval_times[r.type]) || 10
+    const rt = times[r.type] || 15
+    const red = solved.packets - r.worstPackets
     return {
-      record: r.type, label: recordDisplayName(r.type), retrieval_time_min: t,
-      worst_packets: r.worst, guaranteed_reduction: r.reduction,
-      priority_score: Number((r.reduction / t).toFixed(2)),
-      outcomes: r.outcomes.map(o => ({ ...o, histories: 1 }))
+      record: r.type,
+      label: recordDisplayName(r.type),
+      retrieval_time_min: rt,
+      worst_packets: r.worstPackets,
+      guaranteed_reduction: red,
+      priority_score: Number((red / rt).toFixed(2)),
+      outcomes: r.outcomes.map(o => ({ values: o.values, packets: o.packets }))
     }
   })
-  if (rankMode === "priority") ranking.sort((a, b) => b.priority_score - a.priority_score || a.worst_packets - b.worst_packets)
-  else ranking.sort((a, b) => a.worst_packets - b.worst_packets || a.retrieval_time_min - b.retrieval_time_min)
-
-  const histories = solved.histories.map(h => {
-    const affected_runs = Object.fromEntries(h.runs.map(r => [r.id, null]))
-    const origins = Object.fromEntries(rawCase.shipments.map(s => [s.id, (s.candidates || [rawCase.runs[0].id])[0]]))
-    const exposed_shipments = rawCase.shipments.filter(s => origins[s.id] in affected_runs).map(s => s.id)
-    return { affected_runs, contaminated_runs: Object.keys(affected_runs), origins, exposed_shipments, cip_states: {}, rework_states: {} }
-  })
-  const makeFlow = (h, label) => ({
-    label, ...h,
-    flow_graph: {
-      ingredient: rawCase.ingredient, batch_lot: rawCase.lot,
-      runs: Object.keys(h.affected_runs).map(id => {
-        const r = rawCase.runs.find(x => x.id === id)
-        return { id, shift: r.shift, finished_lot: r.lot, mixer_id: r.mixer_id || null, direct_used: true, contaminated: true }
-      }),
-      shipments: h.exposed_shipments.map(sid => {
-        const s = rawCase.shipments.find(x => x.id === sid)
-        const r = rawCase.runs.find(x => x.id === h.origins[sid])
-        return { id: sid, origin_run: h.origins[sid], destination: s.destination, packets: s.packets, finished_lot: r.lot }
-      })
-    }
-  })
-  const first = histories[comparison % histories.length]
-  const second = histories.length > 1 ? histories[(comparison + 1) % histories.length] : null
+  if (rankMode === "priority") ranking.sort((a, b) => b.priority_score - a.priority_score || b.guaranteed_reduction - a.guaranteed_reduction)
   return {
-    solver_engine: "Offline Exact JS",
-    rank_mode: rankMode,
-    staff_count: 1,
-    history_count: histories.length,
-    packets_in_scope: solved.total,
-    total_packets: totalAll,
-    packets_spared: totalAll - solved.total,
-    financial_impact: {
-      packet_value_inr: unitVal, total_value_inr: totalVal,
-      confirmed_risk_inr: confirmedRisk, possible_risk_inr: possibleRisk,
-      at_risk_inr: atRisk, spared_value_inr: sparedVal,
-      spared_pct: totalVal ? Number((100 * sparedVal / totalVal).toFixed(1)) : 0
-    },
+    solver_engine: "Local JS Fallback (open server.py for OR-Tools CP-SAT)",
+    packets_in_scope: solved.packets,
+    packets_spared: totalAll - solved.packets,
+    history_count: solved.histories.length,
     distribution,
     cleared_shipments: cleared,
-    histories: [first, second].filter(Boolean),
-    competing_histories: [first && makeFlow(first, "History A"), second && makeFlow(second, "History B")].filter(Boolean),
     ranking,
+    two_step_plan: null,
     parallel_plan: null,
-    two_step_plan: null
+    competing_histories: histories,
+    financial_impact: {
+      packet_value_inr: unitPrice,
+      total_value_inr: totalInr,
+      confirmed_risk_inr: confInr,
+      possible_risk_inr: possInr,
+      at_risk_inr: atRiskInr,
+      spared_value_inr: sparedInr,
+      spared_pct: totalInr > 0 ? Number(((sparedInr / totalInr) * 100).toFixed(1)) : 0
+    }
   }
 }
 
@@ -284,10 +283,8 @@ function renderDiagnosis(diag, targetEl = byId("conflict-diagnosis")) {
     const box = element("div", undefined, "mus-item")
     box.append(element("span", `${item.label}: ${item.asserted_value}`))
     if (item.record && result && result.ranking) {
-      const recObj = result.ranking.find(r => r.record === item.record)
-      if (recObj) {
-        box.append(button("Re-check Document", "outline", () => openRecord(recObj)))
-      }
+      const recObj = result.ranking.find(r => r.record === item.record) || { record: item.record, label: item.label }
+      box.append(button("Re-check Document", "outline", () => openManual(recObj)))
     }
     itemsWrap.append(box)
   }
@@ -346,6 +343,7 @@ function switchTab(tab) {
     byId(id).hidden = !showIds.has(id)
   }
   byId("investigation").setAttribute("aria-pressed", tab === "investigation")
+  if (tab === "investigation") drawLinks()
   byId("evidence").setAttribute("aria-pressed", tab === "evidence")
   byId("adversarial-tab").setAttribute("aria-pressed", tab === "adversarial")
   byId("benchmark-tab").setAttribute("aria-pressed", tab === "benchmark")
@@ -356,7 +354,8 @@ function renderScenarioBar() {
   bar.replaceChildren(element("span", "Scenarios:", "scenario-bar-label"))
   for (const sc of scenarios) {
     const active = currentCase.scenario_id === sc.id
-    const btn = button(sc.name, active ? "scenario-pill active" : "scenario-pill", () => {
+    const name = sc.name.split(" (")[0].replace(" · Lot ", " · ")
+    const btn = button(name, active ? "scenario-pill active" : "scenario-pill", () => {
       runAction(() => startCase(sc.case))
     })
     btn.title = sc.subtitle
@@ -381,7 +380,12 @@ function renderScenarioBar() {
 
 function renderFinancialStrip() {
   const fin = result.financial_impact
-  if (!fin) return
+  const strip = byId("financial-strip")
+  if (!fin) {
+    strip.hidden = true
+    return
+  }
+  strip.hidden = false
   byId("fin-spared-val").textContent = formatInr(fin.spared_value_inr)
   byId("fin-spared-pct").textContent = `${fin.spared_pct}% of total value saved`
   byId("fin-risk-val").textContent = formatInr(fin.at_risk_inr)
@@ -394,14 +398,14 @@ function render() {
   if (offline) {
     result = fromOfflineSolve(currentCase, evidence)
   }
-  const resolved = result.history_count === 1 || (result.ranking.length === 0 && result.distribution.every(d => d.exposure === "confirmed"))
+  const resolved = result.distribution.every(d => d.exposure === "confirmed")
   const activeScenario = scenarios.find(s => s.id === currentCase.scenario_id)
   byId("case-label").textContent = (currentCase.factory || (activeScenario ? "Pre-loaded scenario" : "Custom case")) + "   /   OpenVerse '26"
   byId("title").textContent = currentCase.ingredient + " · Lot " + currentCase.lot
   const runSummary = currentCase.consumed_grams
     ? number(currentCase.consumed_grams) + " g consumed across " + currentCase.runs.length + " production runs."
     : (currentCase.affected_count || 1) + " of " + currentCase.runs.length + " production runs used this ingredient lot."
-  byId("summary").textContent = activeScenario ? activeScenario.description : runSummary
+  byId("summary").textContent = activeScenario && activeScenario.id !== "scan-s17" ? activeScenario.description : runSummary
   byId("entries").textContent = evidence.length
   byId("reset").textContent = currentCase.scenario_id === scenarios[0].id ? "Reset demo" : "Load default demo"
   byId("status").textContent = resolved ? "Scope resolved" : "Under investigation"
@@ -441,25 +445,125 @@ function render() {
   note.replaceChildren()
   const excludedCount = result.cleared_shipments ? result.cleared_shipments.length : 0
   note.append(element("span", result.packets_spared
-    ? `${number(result.packets_spared)} safe packets across ${excludedCount} shipment(s) ruled out by zero-false-negative proof.`
-    : "All modeled shipments currently remain in scope until disambiguated."))
+    ? `${number(result.packets_spared)} packets ruled out across ${excludedCount} shipment(s) (0 feasible paths).`
+    : "Select a destination to see why it remains in scope."))
 
   if (result.cleared_shipments && result.cleared_shipments.length) {
     const det = element("details", undefined, "cleared-list")
-    det.append(element("summary", `View ${result.cleared_shipments.length} cleared safe shipment(s)`))
+    det.append(element("summary", `View ${result.cleared_shipments.length} excluded shipment(s)`))
     for (const cs of result.cleared_shipments) {
       det.append(element("div", `${cs.id} · ${cs.destination} — ${number(cs.packets)} packets (0 feasible contamination paths)`))
     }
     note.append(det)
   }
 
+  renderMap()
   renderRanking()
   renderFlowGraph()
   renderPaths()
   renderLog()
 }
 
+function renderMap() {
+  const input = currentCase
+  byId("origin-lot").textContent = input.lot
+  byId("stock").textContent = input.consumed_grams ? number(input.consumed_grams) + " g" : "Suspect lot"
+  const runs = byId("runs")
+  const destinations = byId("destinations")
+  runs.replaceChildren()
+  destinations.replaceChildren()
+  const affected = new Set(result.distribution.flatMap(s => s.possible_origins))
+  for (const run of input.runs) {
+    const node = element("div", undefined, "node run")
+    node.classList.toggle("inactive", !affected.has(run.id))
+    node.append(element("strong", run.id), element("small", run.lot + " · " + run.shift + (run.mixer_id ? " · " + run.mixer_id : "")))
+    runs.append(node)
+  }
+  for (const shipment of input.shipments) {
+    const row = result.distribution.find(s => s.id === shipment.id)
+    const node = button("", "node destination", () => {
+      showWitnessCallout(row)
+      byId("witness-callout").scrollIntoView({ block: "center", behavior: "smooth" })
+    })
+    node.disabled = !row || row.exposure === "confirmed"
+    node.classList.toggle("inactive", !row)
+    node.classList.toggle("confirmed", row?.exposure === "confirmed")
+    const caption = shipment.id + " · " + number(shipment.packets) + " pkts"
+    node.append(element("strong", shipment.destination), element("small", caption))
+    destinations.append(node)
+  }
+  drawLinks()
+  requestAnimationFrame(drawLinks)
+}
+
+function drawLinks() {
+  if (!result || byId("dashboard").hidden) return
+  const svg = byId("connections")
+  svg.replaceChildren()
+  const canvas = svg.getBoundingClientRect()
+  if (!canvas.width || !canvas.height) return
+  const runs = [...byId("runs").children]
+  const destinations = [...byId("destinations").children]
+  function link(from, to, style) {
+    if (!from || !to) return
+    const a = from.getBoundingClientRect()
+    const b = to.getBoundingClientRect()
+    const x = a.right - canvas.left
+    const y = a.top + a.height / 2 - canvas.top
+    const end = b.left - canvas.left
+    const target = b.top + b.height / 2 - canvas.top
+    const mid = (x + end) / 2
+    const path = document.createElementNS(SVG_NS, "path")
+    path.setAttribute("d", "M" + x + " " + y + " C" + mid + " " + y + " " + mid + " " + target + " " + end + " " + target)
+    path.setAttribute("class", style)
+    svg.append(path)
+  }
+  const input = currentCase
+  const certainRuns = new Set()
+  for (const entry of (storedCase?.evidence || [])) {
+    if (!entry.record.startsWith("dispatch:") || !entry.values) continue
+    const id = entry.record.slice(9)
+    if (result.distribution.some(s => s.id === id)) continue
+    const run = runs[input.runs.findIndex(r => r.id === entry.values[0])]
+    const destination = destinations[input.shipments.findIndex(s => s.id === id)]
+    link(run, destination, "verified-other")
+  }
+  for (const shipment of result.distribution) {
+    const index = input.shipments.findIndex(s => s.id === shipment.id)
+    for (const origin of shipment.possible_origins) {
+      const run = runs[input.runs.findIndex(r => r.id === origin)]
+      const confirmed = shipment.exposure === "confirmed" && shipment.possible_origins.length === 1
+      if (confirmed) certainRuns.add(run)
+      link(run, destinations[index], confirmed ? "solid" : "possible-link")
+    }
+  }
+  const originEl = byId("origin-lot").parentElement
+  for (const run of runs) {
+    if (!run.classList.contains("inactive")) {
+      link(originEl, run, certainRuns.has(run) ? "solid" : "possible-link")
+    }
+  }
+}
+new ResizeObserver(drawLinks).observe(byId("map"))
+
+function explainCapacity(shipment) {
+  const input = currentCase
+  const evidenceList = storedCase?.evidence || []
+  if (shipment.possible_origins.length !== 1 || shipment.candidates?.length !== 2) return
+  const alternate = shipment.candidates.find(id => id !== shipment.possible_origins[0])
+  const run = input.runs.find(r => r.id === alternate)
+  if (!run?.capacity) return
+  const other = evidenceList.find(e => e.record.startsWith("dispatch:") && e.values?.[0] === alternate)
+  if (!other) return
+  const dispatched = input.shipments.find(s => s.id === other.record.slice(9))
+  if (!dispatched || dispatched.packets + shipment.packets <= run.capacity) return
+  return dispatched.id + " used " + alternate + " for " + number(dispatched.packets) +
+    " packets. That leaves too little capacity for " + shipment.id + ", so " +
+    shipment.destination + " must have received " + shipment.possible_origins[0] + "."
+}
+
 function showWitnessCallout(row) {
+  if (!row) return
   const box = byId("witness-callout")
   box.hidden = false
   const incRuns = row.included_witness ? (row.included_witness.contaminated_runs || Object.keys(row.included_witness.affected_runs)).join(", ") : "?"
@@ -468,7 +572,7 @@ function showWitnessCallout(row) {
   const excOrig = row.excluded_witness ? row.excluded_witness.origins[row.id] : "?"
   box.replaceChildren(
     element("strong", `Why ${row.id} (${row.destination}, ${number(row.packets)} packets) remains in scope: `),
-    element("span", `Included when contaminated run(s) = [${incRuns}] and ${row.id} ships from ${incOrig}. Excluded only if contaminated run(s) = [${excRuns}] (${row.id} from ${excOrig}).`)
+    element("span", `Included when contaminated run(s) = [${incRuns}] and ${row.id} ships from ${incOrig}. Excluded only if contaminated run(s) = [${excRuns}] (${row.id} from ${excOrig}). Click a missing record to rule out one side.`)
   )
 }
 
@@ -481,9 +585,14 @@ function renderRanking() {
   byId("rank-scope").classList.toggle("active", rankMode === "worst_packets")
   for (const n of [1, 2, 3]) byId("staff-" + n).classList.toggle("active", staffCount === n)
 
+  const resolved = result.distribution.every(s => s.exposure === "confirmed")
+  byId("records-title").firstChild.textContent = resolved ? "Scope confirmed" : "Missing records "
+  byId("missing").hidden = resolved
+  byId("rank-priority").parentElement.hidden = resolved
+
   // Parallel Dispatch Plan Banner
   const pBanner = byId("parallel-banner")
-  if (staffCount > 1 && result.parallel_plan) {
+  if (!resolved && staffCount > 1 && result.parallel_plan) {
     const pp = result.parallel_plan
     pBanner.hidden = false
     pBanner.replaceChildren(
@@ -498,7 +607,7 @@ function renderRanking() {
         element("strong", lane.label)
       )
       const recObj = result.ranking.find(r => r.record === lane.record)
-      if (recObj) card.append(button("Reveal", "outline", () => openRecord(recObj)))
+      if (recObj) card.append(button(offline || recObj.record.startsWith("cip:") || recObj.record.startsWith("rework:") ? "Reveal" : "Scan", "outline", () => openRecord(recObj)))
       lanes.append(card)
     }
     pBanner.append(lanes)
@@ -507,32 +616,34 @@ function renderRanking() {
   }
 
   const adaptive = byId("adaptive-banner")
-  if (result.two_step_plan && result.ranking.length > 1) {
+  if (!resolved && result.two_step_plan && result.ranking.length > 1 && result.two_step_plan.worst_packets < result.ranking[0].worst_packets) {
     const plan = result.two_step_plan
-    const branches = plan.branches
-      .filter(b => b.next_record)
-      .slice(0, 3)
-      .map(b => `${(b.values || ["unreadable"]).join("+")} → ${recordDisplayName(b.next_record)}`)
-      .join("; ")
+    const branches = plan.branches.map(b => element("div", (b.values || ["Unreadable"]).join(" + ") +
+      " → " + (b.next_record ? recordDisplayName(b.next_record) : "No further guaranteed reduction")))
     adaptive.hidden = false
     adaptive.replaceChildren(
-      element("strong", "2-Step Adaptive Plan: "),
-      element("span", `Pull ${recordDisplayName(plan.first_record)} first${branches ? " (" + branches + ")" : ""} → worst case ${number(plan.worst_packets)} packets left.`)
+      element("strong", "Two-record plan · At most " + number(plan.worst_packets) + " left"),
+      element("div", "Start with " + recordDisplayName(plan.first_record)),
+      ...branches
     )
   } else {
     adaptive.hidden = true
   }
 
-  if (!result.ranking.length || result.history_count === 1) {
-    container.append(element("p", "Evidence sufficiently narrows all modeled routes. Generate a Targeted Recall Notice or export CSV.", "message"))
+  if (resolved || !result.ranking.length) {
+    container.append(element("p", resolved ? "All feasible histories agree on the affected shipments." : "No records remain. Keep all possible shipments in scope.", "message"))
+    const explanation = result.distribution.map(explainCapacity).find(Boolean)
+    if (explanation) container.append(element("p", explanation, "inference"))
     return
   }
 
   const top = result.ranking[0]
   if (top.guaranteed_reduction === 0) {
-    container.append(element("p", "No single record alone shrinks the worst case; follow the parallel or 2-step plan above.", "message"))
+    container.append(element("p", "No single record guarantees a smaller scope.", "message"))
   }
 
+  const other = element("details", undefined, "alternatives")
+  other.append(element("summary", "Other records (" + (result.ranking.length - 1) + ")"))
   result.ranking.forEach((record, index) => {
     const isBest = index === 0 && (record.guaranteed_reduction > 0 || result.two_step_plan)
     const panel = element("div", undefined, isBest ? "record best" : "record")
@@ -558,9 +669,13 @@ function renderRanking() {
       const label = outcome.values ? outcome.values.join(" + ") : "Unreadable / missing"
       details.append(element("div", `${label} → ${number(outcome.packets)} packets left`))
     }
-    panel.append(details, button("Reveal " + (record.label || recordDisplayName(record.record)), isBest ? "primary" : "outline", () => openRecord(record)))
-    container.append(panel)
+    const useScan = !offline && !record.record.startsWith("cip:") && !record.record.startsWith("rework:")
+    const btnLabel = (useScan ? "Scan " : "Reveal ") + (record.label || recordDisplayName(record.record))
+    panel.append(details, button(btnLabel, isBest ? "primary" : "outline", () => openRecord(record)))
+    if (index === 0) container.append(panel)
+    else other.append(panel)
   })
+  if (result.ranking.length > 1) container.append(other)
 }
 
 function renderFlowGraph() {
@@ -568,6 +683,7 @@ function renderFlowGraph() {
   wrap.replaceChildren()
   const histories = result.competing_histories || []
   if (!histories.length) return
+  if (histories.length === 1) historyView = "both"
 
   const histA = histories[0]
   const histB = histories[1] || null
@@ -648,7 +764,7 @@ function renderFlowGraph() {
     drawCurve(batchPos.x, batchPos.y, pos.x, pos.y, edgeColor(inA, inB), inA || inB)
   }
 
-  // CIP & Rework edges between runs (curved arcs on the left side of the Run column)
+  // CIP & Rework edges between runs
   const drawInterRunEdge = (fromId, toId, edgeId, kind, idx) => {
     const p1 = runPos.get(fromId)
     const p2 = runPos.get(toId)
@@ -765,8 +881,11 @@ function renderPaths() {
   const histories = result.competing_histories || []
   const paths = byId("paths")
   paths.replaceChildren()
-  byId("route-title").textContent = result.history_count === 1 ? "Identified route · Flow graph" : "Competing histories · Flow graph"
+  const agreement = histories.length > 1 && histories[0].exposed_shipments.join() === histories[1].exposed_shipments.join()
+  byId("route-title").textContent = result.history_count === 1 ? "Identified route · Flow graph"
+    : agreement ? "Two histories, same exposure · Flow graph" : "Competing histories · Flow graph"
   byId("next").hidden = result.history_count < 3
+  byId("view-b").disabled = histories.length < 2
 
   const runsMap = new Map(currentCase.runs.map(r => [r.id, r]))
   const shipsMap = new Map(currentCase.shipments.map(s => [s.id, s]))
@@ -793,6 +912,12 @@ function renderPaths() {
       for (const stop of stops) route.append(element("span", stop))
       group.append(route)
     }
+    if (agreement) {
+      const remaining = currentCase.shipments.filter(s => !history.exposed_shipments.includes(s.id))
+      if (remaining.length) {
+        group.append(element("p", remaining.map(s => s.id + " from " + history.origins[s.id]).join(" · ")))
+      }
+    }
     paths.append(group)
   })
 }
@@ -801,13 +926,24 @@ function renderLog() {
   const log = byId("timeline")
   log.replaceChildren()
   if (!evidence.length) {
-    log.append(element("p", "No records entered yet. Reveal a record or upload scanned paperwork from the Investigation tab.", "message"))
+    log.append(element("p", "No records entered yet. Scan or reveal a record from the Trace map tab.", "message"))
     return
   }
   evidence.forEach((entry, index) => {
     const row = element("div", undefined, "log-row")
     const valText = entry.values ? entry.values.join(" + ") : "Marked illegible / missing (all histories preserved)"
     row.append(element("h3", recordDisplayName(entry.type)), element("span", valText))
+    const evMeta = storedCase?.evidence?.[index]
+    const source = storedCase?.events?.find(e => e.entry?.record === entry.type && evMeta && e.entry?.revision === evMeta.revision)?.source
+    if (source) {
+      const details = element("details")
+      details.append(
+        element("summary", source.engine + " · Reviewed"),
+        element("p", (source.fields || []).join(" · ")),
+        element("small", "SHA-256 " + source.sha256)
+      )
+      row.append(details)
+    }
     if (index === evidence.length - 1) {
       row.append(button("Undo entry", "outline", () => runAction(async () => {
         if (offline) {
@@ -823,7 +959,94 @@ function renderLog() {
   })
 }
 
-function openRecord(record) {
+function openRecord(item) {
+  const record = item.record
+  activeRecord = record
+  if (offline || record.startsWith("cip:") || record.startsWith("rework:")) {
+    return openManual(item)
+  }
+  draft = null
+  byId("scan-title").textContent = item.label || recordDisplayName(record)
+  byId("scan-instructions").textContent = record === "mixer"
+    ? "Scan the mixer log photo to find the lot and every run that used it, or enter manually."
+    : record === "shift"
+      ? "Scan the shift log photo to find the lot and shift, or enter manually."
+      : "Scan the dispatch record photo to identify its source run, or enter manually."
+  byId("scan-status").textContent = ""
+  byId("scan-error").textContent = ""
+  byId("scan-error").hidden = true
+  byId("image").value = ""
+  byId("upload-options").hidden = false
+  byId("scan-view").hidden = true
+  byId("approve").hidden = true
+  const samples = byId("samples")
+  samples.replaceChildren()
+  const file = record.startsWith("dispatch:") ? record.slice(9) : record
+  if (currentCase.scenario_id === "scan-s17" && ["mixer", "shift", "D1", "D3"].includes(file)) {
+    samples.append(button("Scan demo sheet", "primary", () => scanImage("/examples/" + file + ".jpg")))
+    if (file === "mixer") samples.append(button("Try wrong lot", "plain", () => scanImage("/examples/other.jpg")))
+  }
+  byId("scan-dialog").showModal()
+}
+
+async function scanImage(input) {
+  return runAction(async () => {
+    draft = null
+    byId("approve").hidden = true
+    byId("scan-status").textContent = "Reading the sheet with RapidOCR…"
+    byId("scan-view").hidden = true
+    const blob = typeof input === "string" ? await requestJson(input, null, true) : input
+    if (picture) URL.revokeObjectURL(picture)
+    picture = URL.createObjectURL(blob)
+    byId("photo-img").src = picture
+    const form = new FormData()
+    form.append("record", activeRecord)
+    form.append("revision", storedCase.revision)
+    form.append("image", blob, "record.jpg")
+    const data = await requestJson(`/api/cases/${storedCase.id}/scan?rank_by=${rankMode}&staff_count=${staffCount}`, form)
+    const photo = byId("photo")
+    photo.querySelectorAll(".box").forEach(node => node.remove())
+    const reading = byId("reading")
+    reading.replaceChildren(element("div", `AI extraction · ${data.engine || "RapidOCR"}`, "eyebrow"))
+    for (const line of data.lines.filter(l => l.matched)) {
+      const box = element("div", undefined, "box")
+      const [left, top, width, height] = line.box.map(value => value * 100 + "%")
+      Object.assign(box.style, { left, top, width, height })
+      photo.append(box)
+      reading.append(element("strong", line.text), element("small", Math.round(line.score * 100) + "% text match"))
+    }
+    reading.append(element("p", "Verify extracted fields against the original sheet before applying."))
+    byId("scan-view").hidden = false
+    byId("upload-options").hidden = true
+    byId("scan-status").textContent = impact(data.preview)
+    draft = { record: activeRecord, values: data.values, revision: storedCase.revision, receipt: data.receipt }
+    byId("approve").hidden = false
+  }, "scan-error").finally(() => {
+    if (!draft) byId("scan-status").textContent = ""
+  })
+}
+
+function impact(preview) {
+  const removed = result.packets_in_scope - preview.packets_in_scope
+  const destinations = preview.distribution.map(s => s.destination).join(", ")
+  return number(removed) + " packets would leave scope. " + number(preview.packets_in_scope) +
+    " would remain" + (destinations ? " in " + destinations : "") + "."
+}
+
+byId("image").onchange = event => {
+  if (event.target.files[0]) scanImage(event.target.files[0])
+}
+byId("manual").onclick = () => {
+  byId("scan-dialog").close()
+  openManual({ record: activeRecord })
+}
+byId("approve").onclick = () => runAction(async () => {
+  const data = await requestJson(`/api/cases/${storedCase.id}/evidence?rank_by=${rankMode}&staff_count=${staffCount}`, draft)
+  acceptCase(data)
+  byId("scan-dialog").close()
+}, "scan-error")
+
+function openManual(record) {
   activeRecord = record.record
   byId("record-title").textContent = record.label || recordDisplayName(activeRecord)
   byId("dialog-mus").hidden = true
@@ -1034,7 +1257,7 @@ function parseManualCaseForm(form) {
   const ingredient = data.get("ingredient").trim()
   const lot = data.get("lot").trim()
   const count = Number(data.get("count"))
-  if (!ingredient || !lot) throw new Error("Enter the ingredient and lot ID.")
+  if (!ingredient || !lot || !Number.isInteger(count) || count < 1) throw new Error("Enter ingredient, lot, and affected run count.")
   const runs = new Map()
   const shipments = []
   let idx = 0
@@ -1057,6 +1280,9 @@ function parseManualCaseForm(form) {
 
 async function startCase(caseDef) {
   if (offline) {
+    if (caseDef.shipments.some(s => s.candidates?.length !== 1) || !caseDef.affected_count) {
+      throw new Error("Use the local server for cases with uncertain origins, CIP carryover, or quantities.")
+    }
     currentCase = caseDef
     evidence = []
     comparison = 0
@@ -1087,6 +1313,7 @@ function openPaperworkModal() {
   byId("paperwork-img-preview").hidden = true
   byId("paperwork-warnings").hidden = true
   byId("paperwork-error").textContent = ""
+  byId("paperwork-error").hidden = true
   byId("paperwork-commit-btn").disabled = true
   byId("sample-cip-scan").hidden = !(currentCase.cip_edges && currentCase.cip_edges.length)
   byId("paperwork-dialog").showModal()
@@ -1130,7 +1357,7 @@ function renderExtractedPaperwork(data) {
   extractedPaperwork = data
   byId("paperwork-preview-wrap").hidden = false
   const card = byId("paperwork-extracted")
-  const engineLabel = data.extraction_engine === "vision_llm" ? "Vision AI (Gemini)" : "Offline Regex Fallback"
+  const engineLabel = data.extraction_engine === "vision_llm" ? "Vision AI (Gemini)" : "Offline Regex / OCR Fallback"
   card.replaceChildren(
     element("div", `Engine: ${engineLabel}${data.fallback_reason ? " (" + data.fallback_reason + ")" : ""}`),
     element("div", `Detected Type: ${data.record_type.toUpperCase()} · Record Key: ${data.record_key || data.record_type}`),
@@ -1176,7 +1403,12 @@ function renderExtractedPaperwork(data) {
   recSel.onchange = () => populatePaperworkChoices(recSel.value, [])
 
   populatePaperworkChoices(chosenKey, data.proposed_value || data.suggested_values)
-  byId("paperwork-commit-btn").disabled = false
+  const mismatch = data.lot_matches_case === false
+  byId("paperwork-commit-btn").disabled = mismatch
+  if (mismatch) {
+    byId("paperwork-error").hidden = false
+    byId("paperwork-error").textContent = "The record references a different lot."
+  }
 }
 
 async function runPaperworkExtract(sampleKind = null) {
@@ -1218,6 +1450,7 @@ byId("paperwork-form").onsubmit = event => {
   event.preventDefault()
   runAction(async () => {
     if (!extractedPaperwork) throw new Error("Extract fields first.")
+    if (extractedPaperwork.lot_matches_case === false) throw new Error("The document references another lot.")
     const chosenKey = byId("paperwork-record-select").value
     const chosen = Array.from(document.querySelectorAll("#paperwork-verify-options input:checked"), i => i.value)
     if (!chosen.length) throw new Error("Verify at least one value before feeding to the solver.")
@@ -1286,7 +1519,7 @@ function renderAdversarial() {
 
   const kpis = element("div", undefined, "adv-grid")
   const c1 = element("div", undefined, fnCount === 0 ? "kpi-card safe" : "kpi-card")
-  c1.append(element("div", "Safety Check (False Negatives)", "kpi-label"), element("div", `${fnCount} FN · 0% Missed`, "kpi-val"))
+  c1.append(element("div", "Missed shipments", "kpi-label"), element("div", `${fnCount} FN · 0% Missed`, "kpi-val"))
   const c2 = element("div", undefined, "kpi-card")
   c2.append(element("div", "Current Recall Scope", "kpi-label"), element("div", `${number(res.packets_in_scope)} packets`, "kpi-val"))
   const c3 = element("div", undefined, "kpi-card")
@@ -1362,7 +1595,8 @@ function renderAdversarial() {
 byId("adv-start").onclick = () => runAction(async () => {
   if (offline) throw new Error("Run python server.py to run Judge Adversarial Mode.")
   const sel = byId("adv-scenario").value
-  const payload = sel === "__current__" ? { case: currentCase } : { scenario_id: sel }
+  const selected = scenarios.find(sc => sc.id === sel)
+  const payload = selected ? { case: selected.case } : { case: currentCase }
   const data = await requestJson("/api/adversarial/start", payload)
   advState = { caseObj: data.case, ev: [], res: data.result, adversarial: data.adversarial, steps: [], truthRevealed: false }
   renderAdversarial()
@@ -1375,7 +1609,7 @@ function renderBenchmark(data) {
 
   const kpis = element("div", undefined, "adv-grid")
   const cards = [
-    ["Safety Guarantee", `${data.false_negatives} / ${data.trials} FN (0%)`, true],
+    ["Missed shipments in simulation", `${data.false_negatives} across ${data.trials} trials`, data.false_negatives === 0],
     ["Records Saved vs Chronological", `${data.record_reduction_vs_chronological_pct}% fewer`, false],
     ["Time Saved vs Chronological", `${data.time_saved_vs_chronological_pct}% faster`, false],
     ["CP-SAT Recalculation Speed", `${data.avg_solve_ms} ms avg (${data.max_solve_ms} ms max)`, true]
@@ -1388,7 +1622,7 @@ function renderBenchmark(data) {
   body.append(kpis)
 
   const chartWrap = element("div", undefined, "bench-chart")
-  chartWrap.append(element("h3", `Mean Missing Records Checked & Retrieval Minutes (${data.trials} Trials${data.include_cip ? " · CIP & Rework Enabled" : ""})`))
+  chartWrap.append(element("h3", `Average records checked and retrieval minutes (${data.trials} trials${data.include_cip ? " · CIP & Rework Enabled" : ""})`))
   const svg = svgEl("svg", { viewBox: "0 0 760 190", class: "flow-svg" })
   const maxRec = Math.max(data.avg_records_chronological, data.avg_records_random, 1)
   const bars = [
@@ -1432,7 +1666,7 @@ function renderBenchmark(data) {
 }
 
 byId("bench-run").onclick = () => runAction(async () => {
-  if (offline) throw new Error("Run python server.py to execute the 50-trial OR-Tools CP-SAT benchmark.")
+  if (offline) throw new Error("Run python server.py to execute the OR-Tools CP-SAT benchmark.")
   const trials = Number(byId("bench-trials").value) || 50
   const seed = Number(byId("bench-seed").value) || 42
   const include_cip = byId("bench-cip").checked
@@ -1499,6 +1733,26 @@ byId("new").onclick = () => {
   byId("case-error").textContent = ""
   byId("case-dialog").showModal()
 }
+byId("library").hidden = offline
+byId("library").onclick = () => runAction(async () => {
+  const data = await requestJson("/api/cases")
+  const box = byId("saved-cases")
+  box.replaceChildren()
+  if (!data.cases.length) {
+    box.append(element("p", "No saved investigations yet.", "message"))
+  } else {
+    for (const item of data.cases) {
+      const label = item.ingredient + " · " + item.lot + " · " + new Date(item.created_at).toLocaleString("en-IN")
+      box.append(button(label, "outline", () => runAction(async () => {
+        acceptCase(await requestJson(`/api/cases/${item.id}?rank_by=${rankMode}&staff_count=${staffCount}`))
+        byId("case-library").close()
+        switchTab("investigation")
+      }, "library-error")))
+    }
+  }
+  byId("case-library").showModal()
+})
+
 byId("reset").onclick = () => runAction(() => startCase(scenarios[0].case))
 for (const cancel of document.querySelectorAll(".cancel")) cancel.onclick = () => cancel.closest("dialog").close()
 
@@ -1536,12 +1790,28 @@ runAction(async () => {
     renderScenarioBar()
     return startCase(scenarios[0].case)
   }
-  const [cfg, scData] = await Promise.all([
+  const [cfg, scData, scanRes] = await Promise.allSettled([
     requestJson("/api/config"),
-    requestJson("/api/scenarios")
+    requestJson("/api/scenarios"),
+    requestJson("/examples/ambiguous-dispatch.json")
   ])
-  if (scData.scenarios && scData.scenarios.length) scenarios = scData.scenarios
-  auth = cfg.supabase
+  if (cfg.status !== "fulfilled") throw cfg.reason
+  if (scData.status !== "fulfilled") throw scData.reason
+  const loadedScenarios = scData.value.scenarios || []
+  if (scanRes.status === "fulfilled" && scanRes.value) {
+    const scanCase = scanRes.value
+    scanCase.scenario_id = "scan-s17"
+    scenarios = [{
+      id: "scan-s17",
+      name: "AI scan · S17",
+      subtitle: "4 runs · Ambiguous dispatches · RapidOCR demo",
+      description: "One kilogram of spice mix. Four shipments. Eight possible histories.",
+      case: scanCase
+    }, ...loadedScenarios]
+  } else if (loadedScenarios.length) {
+    scenarios = loadedScenarios
+  }
+  auth = cfg.value.supabase
   if (auth) {
     accessToken = sessionStorage.getItem("recallToken")
     if (!accessToken) {
@@ -1557,7 +1827,8 @@ runAction(async () => {
   try {
     const data = await requestJson(`/api/cases/${saved.id}?rank_by=${rankMode}&staff_count=${staffCount}`)
     acceptCase(data)
-  } catch {
+  } catch (error) {
+    if (error.message !== "Unknown investigation") throw error
     return startCase(scenarios[0].case)
   }
 })

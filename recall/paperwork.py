@@ -8,6 +8,7 @@ import zlib
 import requests
 
 from .models import Case
+from .vision import ScanError, read_image
 
 
 def _extract_pdf_text(raw: bytes) -> str:
@@ -73,9 +74,15 @@ def extract_text_from_upload(filename: str, content: bytes) -> tuple[str, str]:
     mime = _guess_mime(filename, content)
     if mime == "application/pdf":
         return _extract_pdf_text(content), "pdf"
-    if mime == "image/png":
-        return _extract_png_text(content), "image"
     if mime.startswith("image/"):
+        try:
+            lines = read_image(content)
+            if lines:
+                return "\n".join(line["text"] for line in lines), "image"
+        except (ScanError, ImportError, OSError):
+            pass
+        if mime == "image/png":
+            return _extract_png_text(content), "image"
         ascii_notes = re.findall(rb"[A-Za-z0-9:,\.\-\s]{8,}", content)
         snippet = " ".join(x.decode("ascii", errors="ignore") for x in ascii_notes[:25])
         return snippet if any(k in snippet.lower() for k in ("lot", "run", "shift", "mixer", "cip", "rework")) else "", "image"
@@ -120,7 +127,7 @@ def _regex_extract_paperwork(
 
     shipments_found: list[str] = []
     for s in case.shipments:
-        if s.candidates and len(s.candidates) > 1 and re.search(rf"\b{re.escape(s.id.upper())}\b", upper):
+        if len(s.candidates or case.runs) > 1 and re.search(rf"\b{re.escape(s.id.upper())}\b", upper):
             shipments_found.append(s.id)
 
     cip_match = None
@@ -210,7 +217,7 @@ def _regex_extract_paperwork(
 
     warnings = []
     if source_kind == "image" and not cleaned:
-        warnings.append("Image contains no embedded OCR text and Gemini Vision is offline; inspect scan manually.")
+        warnings.append("No readable text extracted from image; verify manually.")
     elif conf_score < 0.75:
         warnings.append("Double-check handwriting or document key before applying to the CP-SAT solver.")
 

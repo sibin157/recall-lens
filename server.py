@@ -2,12 +2,14 @@ import csv
 import hashlib
 import io
 import os
+import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from flask import Flask, Response, abort, g, request, send_from_directory
 from dotenv import load_dotenv
+from flask import Flask, Request, Response, abort, g, request, send_from_directory
+from itsdangerous import BadSignature, URLSafeTimedSerializer
 from pydantic import ValidationError
 from werkzeug.exceptions import HTTPException
 
@@ -19,6 +21,11 @@ from recall.paperwork import build_sample_pdf, parse_paperwork
 from recall.scenarios import get_scenario, list_scenarios
 from recall.solver import Conflict, SearchLimit, analyze, analyze_timed, diagnose_conflict_mus
 from recall.storage import LocalStore, SupabaseStore
+from recall.vision import ScanError, scan
+
+
+class RecallRequest(Request):
+    max_form_memory_size = 5 * 1024 * 1024
 
 
 def active_entries(events):
@@ -162,6 +169,8 @@ def _build_public_snapshot(share_code: str, case: Case, result: dict) -> dict:
 
 def create_app(database=None, *, store=None, auth=None):
     app = Flask(__name__, static_folder=None)
+    app.request_class = RecallRequest
+    receipts = URLSafeTimedSerializer(os.getenv("RECALL_SIGNING_KEY") or secrets.token_hex(32))
     app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
     if store is None:
         if database is None and os.getenv("SUPABASE_DB_URL"):
@@ -172,7 +181,6 @@ def create_app(database=None, *, store=None, auth=None):
     if isinstance(store, SupabaseStore) and not auth:
         raise ValueError("Supabase storage requires authenticated access")
 
-    # Ephemeral live snapshots for public shopkeeper /check queries
     public_snapshots: dict[str, dict] = {}
     for sc in list_scenarios():
         sc_case = Case.model_validate(sc["case"])
@@ -225,6 +233,10 @@ def create_app(database=None, *, store=None, auth=None):
     def incomplete(error):
         return {"error": str(error), "code": "search_limit"}, 422
 
+    @app.errorhandler(ScanError)
+    def invalid_image(error):
+        return {"error": str(error)}, 422
+
     @app.errorhandler(HTTPException)
     def http_error(error):
         return {"error": error.description}, error.code
@@ -235,6 +247,13 @@ def create_app(database=None, *, store=None, auth=None):
         if name not in {"index.html", "style.css", "app.js", "solver.js", "check.html"}:
             return {"error": "Not found"}, 404
         return send_from_directory(app.root_path, name, max_age=0)
+
+    @app.get("/examples/<name>")
+    def example(name):
+        if name not in {"ambiguous-dispatch.json", "mixer.jpg", "D1.jpg", "D3.jpg", "shift.jpg", "other.jpg"}:
+            abort(404)
+        folder = "examples" if name.endswith(".json") else "examples/records"
+        return send_from_directory(Path(app.root_path) / folder, name, max_age=0)
 
     @app.get("/check")
     def check_page():
@@ -248,7 +267,6 @@ def create_app(database=None, *, store=None, auth=None):
             abort(400, "Provide code or scenario query parameter")
         snap = public_snapshots.get(code)
         if snap is None and not auth:
-            # Look up persisted cases by derived share_code in local mode
             for case_id, case, _, _ in store.list_cases(None):
                 if _share_code_for_case_id(case_id) == code:
                     _, events = store.load(None, case_id)
@@ -261,7 +279,6 @@ def create_app(database=None, *, store=None, auth=None):
         if lot:
             match = verdicts_dict.get(lot)
             if not match:
-                # Also match by finished lot ID (case-insensitive)
                 lot_u = lot.upper()
                 match = next(
                     (v for v in verdicts_dict.values() if any(fl.upper() == lot_u for fl in v["finished_lots"])),
@@ -334,13 +351,21 @@ def create_app(database=None, *, store=None, auth=None):
         register_public_snapshot(_share_code_for_case_id(case_id), case, result)
         return snapshot(case_id, case, events, result)
 
-    def update(case_id, change, action, preview=False, rank_by=None, staff_count=1):
+    def update(case_id, change, action, preview=False, rank_by=None, staff_count=1, receipt=None):
         case, events = load(case_id)
         if change.revision != len(events):
             raise Conflict("This case changed. Reload it before submitting evidence.")
         event = {"action": action, "time": datetime.now(timezone.utc).isoformat()}
         if action == "apply":
             event["entry"] = change.model_dump()
+            if receipt:
+                try:
+                    proof = receipts.loads(receipt, max_age=900)
+                except BadSignature as exc:
+                    raise Conflict("The scan has expired or changed. Scan the record again.") from exc
+                if proof["case"] != case_id or proof["entry"] != event["entry"]:
+                    raise Conflict("The record differs from the scan. Scan it again or choose manual entry.")
+                event["source"] = proof["source"]
         elif not active_entries(events):
             raise Conflict("No evidence to undo")
         events.append(event)
@@ -351,6 +376,29 @@ def create_app(database=None, *, store=None, auth=None):
         register_public_snapshot(_share_code_for_case_id(case_id), case, result)
         return snapshot(case_id, case, events, result)
 
+    @app.post("/api/cases/<case_id>/scan")
+    def scan_record(case_id):
+        case, events = load(case_id)
+        revision = request.form.get("revision", type=int)
+        record = request.form.get("record")
+        if revision != len(events):
+            raise Conflict("This case changed. Reload it before scanning.")
+        if record not in {r["record"] for r in analyze(case, active_entries(events))["ranking"]}:
+            raise Conflict("Select a missing record first.")
+        image = request.files.get("image")
+        if not image:
+            raise ScanError("Select an image to scan.")
+        result = scan(case, record, image.read())
+        entry = Evidence(revision=revision, record=record, values=result["values"])
+        preview_res = update(case_id, entry, "apply", preview=True)
+        source = {
+            "engine": result["engine"],
+            "sha256": result["sha256"],
+            "fields": [line["text"] for line in result["lines"] if line.get("matched")],
+        }
+        receipt = receipts.dumps({"case": case_id, "entry": entry.model_dump(), "source": source})
+        return {**result, "receipt": receipt, "preview": preview_res["result"]}
+
     @app.post("/api/cases/<case_id>/preview")
     def preview(case_id):
         return update(
@@ -360,9 +408,13 @@ def create_app(database=None, *, store=None, auth=None):
 
     @app.post("/api/cases/<case_id>/evidence")
     def apply(case_id):
+        payload = request.get_json()
+        receipt = payload.pop("receipt", None) if isinstance(payload, dict) else None
+        if receipt is not None and not isinstance(receipt, str):
+            raise ScanError("Invalid scan receipt")
         return update(
-            case_id, Evidence.model_validate(request.get_json()), "apply",
-            rank_by=request.args.get("rank_by"), staff_count=_staff_arg(),
+            case_id, Evidence.model_validate(payload), "apply",
+            rank_by=request.args.get("rank_by"), staff_count=_staff_arg(), receipt=receipt,
         )
 
     @app.post("/api/cases/<case_id>/undo")
