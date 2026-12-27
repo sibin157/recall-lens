@@ -278,17 +278,18 @@ function switchTab(tab) {
 }
 
 function renderScenarioBar() {
-  const bar = byId("scenario-bar")
-  bar.replaceChildren(element("span", "Scenarios:", "scenario-bar-label"))
-  for (const sc of scenarios) {
-    const active = currentCase.scenario_id === sc.id
-    const name = sc.name.split(" (")[0].replace(" · Lot ", " · ")
-    const btn = button(name, active ? "scenario-pill active" : "scenario-pill", () => {
-      runAction(() => startCase(sc.case))
-    })
-    btn.title = sc.subtitle
-    bar.append(btn)
-  }
+  const picker = byId("scenario")
+  picker.replaceChildren(...scenarios.map(sc => new Option(sc.name.split(" (")[0], sc.id)))
+  if (!scenarios.some(sc => sc.id === currentCase.scenario_id)) picker.add(new Option("Custom case", ""))
+  picker.value = currentCase.scenario_id || ""
+  picker.onchange = () => runAction(async () => {
+    const selected = scenarios.find(sc => sc.id === picker.value)
+    try {
+      if (selected) await startCase(selected.case)
+    } finally {
+      picker.value = currentCase.scenario_id || ""
+    }
+  })
   const sel = byId("adv-scenario")
   const prevVal = sel.value
   sel.replaceChildren(
@@ -312,12 +313,12 @@ function render() {
   }
   const resolved = result.distribution.every(d => d.exposure === "confirmed")
   const activeScenario = scenarios.find(s => s.id === currentCase.scenario_id)
-  byId("case-label").textContent = (currentCase.factory || (activeScenario ? "Pre-loaded scenario" : "Custom case")) + "   /   OpenVerse '26"
+  byId("case-label").textContent = currentCase.factory || (activeScenario ? "Demo case" : "Investigation")
   byId("title").textContent = currentCase.ingredient + " · Lot " + currentCase.lot
   const runSummary = currentCase.consumed_grams
     ? number(currentCase.consumed_grams) + " g consumed across " + currentCase.runs.length + " production runs."
     : (currentCase.affected_count || 1) + " of " + currentCase.runs.length + " production runs used this ingredient lot."
-  byId("summary").textContent = activeScenario && activeScenario.id !== "scan-s17" ? activeScenario.description : runSummary
+  byId("summary").textContent = runSummary
   byId("entries").textContent = evidence.length
   byId("reset").textContent = currentCase.scenario_id === scenarios[0].id ? "Reset demo" : "Load default demo"
   byId("status").textContent = resolved ? "Scope resolved" : "Under investigation"
@@ -347,19 +348,16 @@ function render() {
       if (idx === 5) td.className = row.exposure
       tr.append(td)
     })
-    if (row.exposure === "possible") {
-      tr.title = "Click to inspect why this shipment stays in scope (included vs. excluded witness)"
-      tr.onclick = () => showWitnessCallout(row)
-    }
+    const destination = tr.cells[3]
+    destination.replaceChildren(button(destText, "plain destination-link", () => inspectShipment(row, row)))
     return tr
   }))
 
-  byId("witness-callout").hidden = true
   const note = byId("scope-note")
   note.replaceChildren()
   const excludedCount = result.cleared_shipments ? result.cleared_shipments.length : 0
   note.append(element("span", result.packets_spared
-    ? `${number(result.packets_spared)} packets ruled out across ${excludedCount} shipments.`
+    ? `${number(result.packets_spared)} packets ruled out across ${excludedCount} shipment${excludedCount === 1 ? "" : "s"}.`
     : "Select a destination to see why it remains in scope."))
 
   if (result.cleared_shipments && result.cleared_shipments.length) {
@@ -378,8 +376,34 @@ function render() {
   renderLog()
 }
 
+let mapView = "geo"
+let locations
+let stopAtlas
+
+function showMapView() {
+  const geo = mapView === "geo" && locations
+  byId("geo-view").disabled = !locations
+  byId("geo-view").title = locations ? "" : "Use Production for destinations without a unique map location."
+  byId("geo-view").setAttribute("aria-pressed", Boolean(geo))
+  byId("run-view").setAttribute("aria-pressed", !geo)
+  byId("atlas").hidden = !geo
+  byId("map").hidden = Boolean(geo)
+  drawLinks()
+}
+
+byId("geo-view").onclick = () => {
+  mapView = "geo"
+  showMapView()
+}
+byId("run-view").onclick = () => {
+  mapView = "run"
+  showMapView()
+}
+
 function renderMap() {
   const input = currentCase
+  locations = atlasPoints(input.shipments)
+  if (locations && new Set(result.distribution.flatMap(s => s.possible_origins)).size > 7) locations = null
   byId("origin-lot").textContent = input.lot
   byId("stock").textContent = input.consumed_grams ? number(input.consumed_grams) + " g" : "Suspect lot"
   const runs = byId("runs")
@@ -395,22 +419,23 @@ function renderMap() {
   }
   for (const shipment of input.shipments) {
     const row = result.distribution.find(s => s.id === shipment.id)
-    const node = button("", "node destination", () => {
-      showWitnessCallout(row)
-      byId("witness-callout").scrollIntoView({ block: "center", behavior: "smooth" })
-    })
-    node.disabled = !row || row.exposure === 'confirmed'
+    const node = button("", "node destination", () => inspectShipment(shipment, row))
     node.classList.toggle("inactive", !row)
     node.classList.toggle("confirmed", row?.exposure === "confirmed")
     const caption = shipment.id + " · " + number(shipment.packets) + " pkts"
     node.append(element("strong", shipment.destination), element("small", caption))
     destinations.append(node)
   }
-  drawLinks()
+  showMapView()
 }
 
 function drawLinks() {
+  stopAtlas?.()
   if (!result || byId("dashboard").hidden) return
+  if (!byId("atlas").hidden) {
+    stopAtlas = drawAtlas(locations, result, inspectShipment)
+    return
+  }
   const svg = byId("connections")
   svg.replaceChildren()
   const canvas = svg.getBoundingClientRect()
@@ -454,7 +479,10 @@ function drawLinks() {
     }
   }
 }
-new ResizeObserver(drawLinks).observe(byId("map"))
+const mapObserver = new ResizeObserver(drawLinks)
+mapObserver.observe(byId("map"))
+mapObserver.observe(byId("atlas"))
+document.fonts.ready.then(drawLinks)
 
 
 function explainCapacity(shipment) {
@@ -474,40 +502,60 @@ function explainCapacity(shipment) {
 }
 
 
-function showWitnessCallout(row) {
-  const box = byId("witness-callout")
-  box.hidden = false
-  const incRuns = row.included_witness ? Object.keys(row.included_witness.affected_runs).join(", ") : "?"
-  const excRuns = row.excluded_witness ? Object.keys(row.excluded_witness.affected_runs).join(", ") : "?"
-  const incOrig = row.included_witness ? row.included_witness.origins[row.id] : "?"
-  const excOrig = row.excluded_witness ? row.excluded_witness.origins[row.id] : "?"
-  box.replaceChildren(
-    element("strong", `Why ${row.id} (${row.destination}, ${number(row.packets)} packets) remains in scope: `),
-    element("span", `Included when affected run(s) = [${incRuns}] and ${row.id} ships from ${incOrig}. Excluded only if affected run(s) = [${excRuns}] (${row.id} from ${excOrig}). Click a missing record to rule out one side.`)
-  )
+function inspectShipment(shipment, row) {
+  const box = byId("shipment-details")
+  byId("shipment-heading").textContent = shipment.destination + " · " + shipment.id
+  const status = !row ? "Ruled out" : row.exposure === "confirmed" ? "Confirmed" : "Possible"
+  box.replaceChildren(element("p", number(shipment.packets) + " packets · " + status))
+  if (!row) {
+    box.append(element("p", "No feasible history links this shipment to lot " + currentCase.lot + "."))
+  } else {
+    const routes = [
+      ["With exposure", row.included_witness],
+      ["Without exposure", row.excluded_witness]
+    ]
+    for (const [title, witness] of routes) {
+      if (!witness) continue
+      const card = element("div", undefined, "witness")
+      const origins = Object.keys(witness.affected_runs).join(" + ")
+      card.append(element("h3", title), element("p", "Lot " + currentCase.lot + " used in " + origins),
+        element("p", shipment.id + " shipped from " + witness.origins[shipment.id]))
+      box.append(card)
+    }
+    if (row.exposure === "confirmed") {
+      box.append(element("p", explainCapacity(row) || "Every feasible history includes this shipment."))
+    }
+  }
+  byId("shipment-dialog").showModal()
 }
 
 function renderRanking() {
   const container = byId("ranking")
   container.replaceChildren()
-  byId("missing").textContent = result.ranking.length
+  byId("missing").textContent = result.ranking.length + " missing"
 
   byId("rank-priority").classList.toggle("active", rankMode === "priority")
   byId("rank-scope").classList.toggle("active", rankMode === "worst_packets")
 
   const adaptive = byId("adaptive-banner")
   const resolved = result.distribution.every(s => s.exposure === "confirmed")
-  byId("records-title").firstChild.textContent = resolved ? "Scope confirmed" : "Missing records "
+  byId("records-title").firstChild.textContent = resolved ? "Scope confirmed" : "Next record "
   byId("missing").hidden = resolved
   byId("rank-priority").parentElement.hidden = resolved
   if (!resolved && result.two_step_plan && result.ranking.length > 1 && result.two_step_plan.worst_packets < result.ranking[0].worst_packets) {
     const plan = result.two_step_plan
-    const branches = plan.branches.map(b => element("div", (b.values || ["Unreadable"]).join(" + ") +
-      " → " + (b.next_record ? recordDisplayName(b.next_record) : "No further guaranteed reduction")))
+    const branches = plan.branches.map(b => {
+      const line = element("div", undefined, "plan-branch")
+      const value = (b.values || ["Unreadable"]).join(" + ")
+      line.append(element("span", value), element("span", "→"),
+        element("b", b.next_record ? recordDisplayName(b.next_record) : "No further guaranteed reduction"))
+      return line
+    })
     adaptive.hidden = false
     adaptive.replaceChildren(
-      element("strong", "Two-record plan · At most " + number(plan.worst_packets) + " left"),
-      element("div", "Start with " + recordDisplayName(plan.first_record)), ...branches
+      element("strong", "Two-record plan"),
+      element("div", "Start with " + recordDisplayName(plan.first_record)), ...branches,
+      element("div", "At most " + number(plan.worst_packets) + " packets left", "plan-result")
     )
   } else {
     adaptive.hidden = true
@@ -517,6 +565,7 @@ function renderRanking() {
     container.append(element("p", resolved ? "All feasible histories agree on the affected shipments." : "No records remain. Keep all possible shipments in scope.", "message"))
     const explanation = result.distribution.map(explainCapacity).find(Boolean)
     if (explanation) container.append(element("p", explanation, "inference"))
+    if (resolved) container.append(button("Review recall notice", "primary", () => byId("open-notice").click()))
     return
   }
 
@@ -532,7 +581,7 @@ function renderRanking() {
     const panel = element("div", undefined, isBest ? "record best" : "record")
     const topRow = element("div", undefined, "record-top")
     if (isBest) topRow.append(element("span", "Retrieve first", "eyebrow"))
-    else topRow.append(element("span", `#${index + 1} candidate`, "record-sub"))
+    else topRow.append(element("span", "Alternative", "record-sub"))
     const effortCls = record.retrieval_time_min <= 8 ? "effort-pill fast" : (record.retrieval_time_min >= 30 ? "effort-pill slow" : "effort-pill")
     topRow.append(element("span", `${record.retrieval_time_min} min retrieval`, effortCls))
     panel.append(topRow)
@@ -547,12 +596,14 @@ function renderRanking() {
     }
 
     const details = element("details")
-    details.append(element("summary", `View ${record.outcomes.length} possible outcome(s)`))
+    details.append(element("summary", "View " + record.outcomes.length + " possible outcomes"))
     for (const outcome of record.outcomes) {
       const label = outcome.values ? outcome.values.join(" + ") : "Unreadable / missing"
       details.append(element("div", `${label} → ${number(outcome.packets)} packets left`))
     }
-    panel.append(details, button((offline ? "Reveal " : "Scan ") + (record.label || recordDisplayName(record.record)), isBest ? "primary" : "outline", () => openRecord(record)))
+    const scan = button((offline ? "Reveal " : "Scan ") + (record.label || recordDisplayName(record.record)), isBest ? "primary" : "outline", () => openRecord(record))
+    scan.classList.add("scan-action")
+    panel.append(scan, details)
     if (index === 0) container.append(panel)
     else other.append(panel)
   })
@@ -593,9 +644,9 @@ function renderFlowGraph() {
 
   // Column titles
   svg.append(
-    svgEl("text", { x: 24, y: 22, fill: "#566b65", "font-size": 11, "font-weight": 700 }, "INGREDIENT BATCH"),
-    svgEl("text", { x: 280, y: 22, fill: "#566b65", "font-size": 11, "font-weight": 700 }, "MIXER / PRODUCTION RUN"),
-    svgEl("text", { x: 575, y: 22, fill: "#566b65", "font-size": 11, "font-weight": 700 }, "OUTBOUND SHIPMENT & CITY")
+    svgEl("text", { x: 24, y: 22, fill: "#a1b3c6", "font-size": 11, "font-weight": 700 }, "INGREDIENT BATCH"),
+    svgEl("text", { x: 280, y: 22, fill: "#a1b3c6", "font-size": 11, "font-weight": 700 }, "MIXER / PRODUCTION RUN"),
+    svgEl("text", { x: 575, y: 22, fill: "#a1b3c6", "font-size": 11, "font-weight": 700 }, "OUTBOUND SHIPMENT & CITY")
   )
 
   const aRuns = new Set(showA ? Object.keys(histA.affected_runs) : [])
@@ -616,10 +667,10 @@ function renderFlowGraph() {
   })
 
   function edgeColor(inA, inB) {
-    if (inA && inB) return "#1d4e89"
-    if (inA) return "#08745f"
-    if (inB) return "#c4711b"
-    return "#dce5e1"
+    if (inA && inB) return "#7bb0ff"
+    if (inA) return "#67efd1"
+    if (inB) return "#ffb16f"
+    return "#33475a"
   }
 
   function drawCurve(x1, y1, x2, y2, color, active) {
@@ -656,7 +707,7 @@ function renderFlowGraph() {
 
   // Batch node
   svg.append(
-    svgEl("rect", { x: 20, y: batchPos.y - 26, width: 165, height: 52, rx: 10, fill: "#103b34" }),
+    svgEl("rect", { x: 20, y: batchPos.y - 26, width: 165, height: 52, rx: 10, fill: "#123534" }),
     svgEl("text", { x: 32, y: batchPos.y - 5, fill: "#99ebce", "font-size": 11, "font-weight": 700 }, `LOT ${currentCase.lot}`),
     svgEl("text", { x: 32, y: batchPos.y + 13, fill: "white", "font-size": 12.5, "font-weight": 600 }, currentCase.ingredient.slice(0, 20))
   )
@@ -668,12 +719,12 @@ function renderFlowGraph() {
     const inB = bRuns.has(r.id)
     const active = inA || inB
     const stroke = edgeColor(inA, inB)
-    const fill = active ? (inA && inB ? "#eef4fc" : (inA ? "#e9f7f1" : "#fdf5ea")) : "#f8faf9"
+    const fill = active ? (inA && inB ? "#182e47" : (inA ? "#163a3d" : "#3b2b22")) : "#152333"
     const label = r.mixer_id ? `${r.id} · ${r.shift} · ${r.mixer_id}` : `${r.id} · ${r.shift}`
     svg.append(
       svgEl("rect", { x: pos.x, y: pos.y - 19, width: 210, height: 38, rx: 8, fill, stroke, "stroke-width": active ? 2 : 1 }),
-      svgEl("text", { x: pos.x + 12, y: pos.y - 2, fill: "#123c36", "font-size": 12.5, "font-weight": 700 }, label),
-      svgEl("text", { x: pos.x + 12, y: pos.y + 13, fill: "#566b65", "font-size": 11 }, `Finished lot ${r.lot}`)
+      svgEl("text", { x: pos.x + 12, y: pos.y - 2, fill: "#f2f6fb", "font-size": 12.5, "font-weight": 700 }, label),
+      svgEl("text", { x: pos.x + 12, y: pos.y + 13, fill: "#a1b3c6", "font-size": 11 }, `Finished lot ${r.lot}`)
     )
   }
 
@@ -684,11 +735,11 @@ function renderFlowGraph() {
     const inB = bShip.has(s.id)
     const active = inA || inB
     const stroke = edgeColor(inA, inB)
-    const fill = active ? (inA && inB ? "#eef4fc" : (inA ? "#e9f7f1" : "#fdf5ea")) : "#f8faf9"
+    const fill = active ? (inA && inB ? "#182e47" : (inA ? "#163a3d" : "#3b2b22")) : "#152333"
     svg.append(
       svgEl("rect", { x: pos.x, y: pos.y - 19, width: 222, height: 38, rx: 8, fill, stroke, "stroke-width": active ? 2 : 1 }),
-      svgEl("text", { x: pos.x + 12, y: pos.y - 2, fill: "#123c36", "font-size": 12.5, "font-weight": 700 }, `${s.id} · ${s.destination}`),
-      svgEl("text", { x: pos.x + 12, y: pos.y + 13, fill: "#566b65", "font-size": 11 }, `${number(s.packets)} packets${active ? " · IN PATH" : ""}`)
+      svgEl("text", { x: pos.x + 12, y: pos.y - 2, fill: "#f2f6fb", "font-size": 12.5, "font-weight": 700 }, `${s.id} · ${s.destination}`),
+      svgEl("text", { x: pos.x + 12, y: pos.y + 13, fill: "#a1b3c6", "font-size": 11 }, `${number(s.packets)} packets${active ? " · IN PATH" : ""}`)
     )
   }
 
@@ -704,6 +755,7 @@ function renderPaths() {
     : agreement ? "Two histories, same exposure" : "Competing histories"
   byId("next").hidden = result.history_count < 3
   byId("view-b").disabled = histories.length < 2
+  syncHistoryButtons()
 
   const runsMap = new Map(currentCase.runs.map(r => [r.id, r]))
   const shipsMap = new Map(currentCase.shipments.map(s => [s.id, s]))
@@ -819,7 +871,7 @@ async function scanImage(input) {
       const [left, top, width, height] = line.box.map(value => value * 100 + "%")
       Object.assign(box.style, { left, top, width, height })
       photo.append(box)
-      reading.append(element("strong", line.text), element("small", Math.round(line.score * 100) + "% text match"))
+      reading.append(element("strong", line.text), element("small", Math.round(line.score * 100) + "% recognition confidence"))
     }
     reading.append(element("p", "Verify both fields against the sheet before applying."))
     byId("scan-view").hidden = false
@@ -1048,6 +1100,8 @@ async function startCase(caseDef) {
     return
   }
   const created = await requestJson(`/api/cases?rank_by=${rankMode}`, caseDef)
+  comparison = 0
+  historyView = "both"
   acceptCase(created)
   switchTab("investigation")
 }
@@ -1321,16 +1375,16 @@ function renderBenchmark(data) {
   const svg = svgEl("svg", { viewBox: "0 0 760 190", class: "flow-svg" })
   const maxRec = Math.max(data.avg_records_chronological, data.avg_records_random, 1)
   const bars = [
-    ["RecallLens (Minimax CP-SAT)", data.avg_records_recalllens, data.avg_time_recalllens_min, "#08745f", 38],
-    ["Random Document Lookup", data.avg_records_random, data.avg_time_random_min, "#d89034", 90],
-    ["Chronological Baseline", data.avg_records_chronological, data.avg_time_chronological_min, "#728a83", 142]
+    ["RecallLens (Minimax CP-SAT)", data.avg_records_recalllens, data.avg_time_recalllens_min, "#67efd1", 38],
+    ["Random Document Lookup", data.avg_records_random, data.avg_time_random_min, "#ffb16f", 90],
+    ["Chronological Baseline", data.avg_records_chronological, data.avg_time_chronological_min, "#7b97ad", 142]
   ]
   for (const [name, recVal, minVal, color, y] of bars) {
     const w = Math.max(12, Math.round((recVal / maxRec) * 320))
     svg.append(
-      svgEl("text", { x: 10, y: y + 14, fill: "#123c36", "font-size": 12.5, "font-weight": 600 }, name),
+      svgEl("text", { x: 10, y: y + 14, fill: "#f2f6fb", "font-size": 12.5, "font-weight": 600 }, name),
       svgEl("rect", { x: 245, y: y - 2, width: w, height: 22, rx: 5, fill: color }),
-      svgEl("text", { x: 255 + w, y: y + 13, fill: "#123c36", "font-size": 12, "font-weight": 700 }, `${recVal} records · ${minVal} min`)
+      svgEl("text", { x: 255 + w, y: y + 13, fill: "#f2f6fb", "font-size": 12, "font-weight": 700 }, `${recVal} records · ${minVal} min`)
     )
   }
   chartWrap.append(svg)
@@ -1365,8 +1419,16 @@ byId("bench-run").onclick = () => runAction(async () => {
   if (offline) throw new Error("Run python server.py to execute the 50-trial OR-Tools CP-SAT benchmark.")
   const trials = Number(byId("bench-trials").value) || 50
   const seed = Number(byId("bench-seed").value) || 42
-  const data = await requestJson("/api/benchmark", { trials, seed })
-  renderBenchmark(data)
+  const control = byId("bench-run")
+  control.disabled = true
+  control.textContent = "Running simulations…"
+  try {
+    const data = await requestJson("/api/benchmark", { trials, seed })
+    renderBenchmark(data)
+  } finally {
+    control.disabled = false
+    control.textContent = "Run benchmark"
+  }
 })
 
 function downloadFile(blob, filename) {
@@ -1449,6 +1511,18 @@ byId("library").onclick = () => runAction(async () => {
 
 byId("reset").onclick = () => runAction(() => startCase(scenarios[0].case))
 for (const cancel of document.querySelectorAll(".cancel")) cancel.onclick = () => cancel.closest("dialog").close()
+
+if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+  const reveal = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue
+      entry.target.animate([{ opacity: .55, transform: "translateY(16px)" },
+        { opacity: 1, transform: "translateY(0)" }], { duration: 480, easing: "ease-out" })
+      reveal.unobserve(entry.target)
+    }
+  })
+  for (const id of ["distribution", "histories-panel"]) reveal.observe(byId(id))
+}
 
 function clearSession() {
   sessionStorage.removeItem("recallToken")

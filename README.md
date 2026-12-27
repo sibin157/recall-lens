@@ -27,6 +27,8 @@ Run the checks with `python -m unittest discover -s tests -v`. Install `pgserver
 
 ## Live demo
 
+**Geography** shows possible links from production runs to city destinations. The run markers are schematic. Dotted paths indicate possible exposure and solid paths indicate confirmed exposure. Select a city to inspect the evidence. **Production** shows the lot, runs and dispatches, including cases with unknown or repeated destinations. The map uses [Natural Earth land](https://www.naturalearthdata.com/downloads/50m-physical-vectors/50m-land/) and [populated places](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-populated-places/). The locally bundled Manrope and IBM Plex Mono fonts include their OFL licenses in `assets/`.
+
 The [default case](examples/ambiguous-dispatch.json) starts with 10,000 packets and eight feasible histories. It tracks one kilogram of spice lot S17. The two morning shipments could have come from either morning run. The afternoon shipments have the same ambiguity.
 
 1. Choose **AI scan · S17**, then **Scan Mixer log → Try wrong lot**. The model reads S99 and the server rejects the mismatch.

@@ -4,9 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>RecallLens · Food Recall Evidence Optimizer</title>
-  <link rel="stylesheet" href="style.css?v=3">
-  <script defer src="solver.js?v=3"></script>
-  <script defer src="app.js?v=3"></script>
+  <link rel="stylesheet" href="style.css?v=4">
+  <script defer src="assets/geography.js"></script>
+  <script defer src="atlas.js"></script>
+  <script defer src="solver.js"></script>
+  <script defer src="app.js?v=4"></script>
 </head>
 <body>
   <header>
@@ -23,25 +25,28 @@
       </nav>
       <div class="bar-actions">
         <button id="library" class="plain">Saved cases</button>
-        <button id="new" class="outline"><span aria-hidden="true">＋</span> New / Upload</button>
+        <button id="new" class="outline"><span aria-hidden="true">＋</span> New case</button>
         <button id="sign-out" hidden>Sign out</button>
       </div>
     </div>
   </header>
 
   <main class="wrap">
-    <div id="scenario-bar" class="scenario-bar" aria-label="Pre-loaded factory scenarios"></div>
-
     <div class="heading" id="case-heading">
       <div>
-        <div class="eyebrow" id="case-label"></div>
+        <div class="case-line">
+          <div id="scenario-bar" class="scenario-bar">
+            <select id="scenario" aria-label="Investigation scenario"></select>
+          </div>
+          <span class="eyebrow" id="case-label"></span>
+        </div>
         <h1 id="title"></h1>
         <p id="summary"></p>
       </div>
       <div class="actions">
         <button id="reset" class="plain">Reset demo</button>
-        <button id="open-paperwork" class="outline"><span aria-hidden="true"></span> Paperwork</button>
-        <button id="open-notice" class="outline"><span aria-hidden="true"></span> Recall notice</button>
+        <button id="open-paperwork" class="outline">Paperwork</button>
+        <button id="open-notice" class="outline">Recall notice</button>
         <button id="export" class="outline"><span aria-hidden="true">↓</span> Export CSV</button>
       </div>
     </div>
@@ -53,16 +58,22 @@
         <section class="scope">
           <div class="panel-head">
             <div>
-              <h2>Exposure map</h2>
-              <span class="subnote" id="solver-latency"></span>
+              <span class="tag" id="status"></span>
             </div>
-            <span class="tag" id="status"></span>
+            <div class="segmented" role="group" aria-label="Exposure view">
+              <button id="geo-view" class="seg-btn" aria-pressed="true">Geography</button>
+              <button id="run-view" class="seg-btn" aria-pressed="false">Production</button>
+            </div>
           </div>
           <div class="metrics" aria-live="polite">
             <div><strong id="packets"></strong>Packets in scope</div>
             <div><strong id="spared"></strong>Ruled out</div>
-            <div><strong id="shipments"></strong>Shipments in scope</div>
+            <div><strong id="shipments"></strong>Shipments</div>
             <div><strong id="histories"></strong>Possible histories</div>
+          </div>
+          <div id="atlas">
+            <canvas id="terrain" aria-hidden="true"></canvas>
+            <div id="pins"></div>
           </div>
           <div id="map">
             <svg id="connections" aria-hidden="true"></svg>
@@ -70,7 +81,10 @@
             <div id="runs"></div>
             <div id="destinations"></div>
           </div>
-          <div class="foot" id="scope-note"></div>
+          <div class="map-bottom">
+            <div class="foot" id="scope-note"></div>
+            <span class="subnote" id="solver-latency"></span>
+          </div>
         </section>
 
         <section class="records">
@@ -81,12 +95,15 @@
               <button id="rank-scope" class="seg-btn" type="button" title="Raw worst-case packets remaining">Raw scope</button>
             </div>
           </div>
-          <div id="adaptive-banner" class="adaptive-banner" hidden></div>
           <div id="ranking"></div>
+          <div id="adaptive-banner" class="adaptive-banner" hidden></div>
         </section>
       </div>
-
-      <section class="distribution">
+      <div class="section-nav">
+        <a href="#distribution">Distribution list <span>↓</span></a>
+        <a href="#histories-panel">Compare histories <span>↓</span></a>
+      </div>
+      <section class="distribution" id="distribution">
         <div class="panel-head"><h2>Distribution list</h2></div>
           <div class="scroll">
             <table>
@@ -103,9 +120,8 @@
               <tbody id="rows"></tbody>
             </table>
           </div>
-          <div id="witness-callout" class="witness-callout" hidden></div>
       </section>
-      <section class="routes">
+      <section class="routes" id="histories-panel">
         <div class="panel-head">
           <div>
             <h2 id="route-title">Competing histories · Flow graph</h2>
@@ -133,38 +149,43 @@
     <section id="adversarial-view" hidden>
       <div class="panel-head">
         <div>
-          <h2>Judge Adversarial Mode · Hide Random Records &amp; Test</h2>
-          <span class="subnote">Plants a valid secret ground-truth history, hides factory logs, and verifies 0% false negatives live.</span>
+          <h2>Hidden-record challenge</h2>
+          <span class="subnote">Compare the solver’s decisions with a hidden factory history.</span>
         </div>
         <div class="actions">
           <select id="adv-scenario" aria-label="Adversarial test scenario"></select>
-          <button id="adv-start" class="primary" type="button">Hide Random Records &amp; Start</button>
+          <button id="adv-start" class="primary" type="button">Start challenge</button>
         </div>
       </div>
       <div id="adv-body" class="adv-body">
-        <p class="message">Select a factory scenario and click <strong>Hide Random Records &amp; Start</strong> to mask ground-truth paperwork and test RecallLens step by step.</p>
+        <p class="message">Reveal records one at a time and check whether every affected shipment stays in scope.</p>
       </div>
     </section>
 
     <section id="benchmark-view" hidden>
       <div class="panel-head">
         <div>
-          <h2>50-Trial Automated Benchmark</h2>
+          <h2>Simulation benchmark</h2>
           <span class="subnote">Evaluates OR-Tools CP-SAT time-weighted minimax against chronological and random document lookup.</span>
         </div>
         <div class="actions">
           <label class="inline-label">Trials <input id="bench-trials" type="number" min="10" max="200" value="50"></label>
           <label class="inline-label">Seed <input id="bench-seed" type="number" min="1" max="99999" value="42"></label>
-          <button id="bench-run" class="primary" type="button">Run 50-Trial Benchmark</button>
+          <button id="bench-run" class="primary" type="button">Run benchmark</button>
         </div>
       </div>
       <div id="bench-body" class="bench-body">
-        <p class="message">Click <strong>Run 50-Trial Benchmark</strong> to run 50 randomized recall investigations with planted ground truth and measure false negatives, records checked, time saved, and solver latency.</p>
+        <p class="message">Compare missed shipments, document counts, retrieval time and solver speed across synthetic cases.</p>
       </div>
     </section>
 
     <footer>Scope depends on complete coverage of relevant runs and dispatches. Review unreadable logs and potential rework/carryover before excluding shipments.</footer>
   </main>
+  <dialog id="shipment-dialog" aria-labelledby="shipment-heading">
+    <h2 id="shipment-heading"></h2>
+    <div id="shipment-details"></div>
+    <div class="actions"><button type="button" class="outline cancel">Close</button></div>
+  </dialog>
 
   <dialog id="case-library" aria-labelledby="library-title">
     <h2 id="library-title">Saved cases</h2>

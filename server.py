@@ -155,9 +155,16 @@ def create_app(database=None, *, store=None, auth=None):
     @app.get("/")
     @app.get("/<name>")
     def frontend(name="index.html"):
-        if name not in {"index.html", "style.css", "app.js", "solver.js"}:
+        if name not in {"index.html", "style.css", "app.js", "solver.js", "atlas.js"}:
             return {"error": "Not found"}, 404
         return send_from_directory(app.root_path, name, max_age=0)
+
+    @app.get("/assets/<name>")
+    def asset(name):
+        if name not in {"geography.js", "manrope.woff2", "ibmplexmono.woff2",
+                        "manrope-OFL.txt", "ibmplexmono-OFL.txt"}:
+            abort(404)
+        return send_from_directory(Path(app.root_path) / "assets", name)
 
     @app.get("/examples/<name>")
     def example(name):
