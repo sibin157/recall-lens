@@ -15,7 +15,7 @@ python -m pip install -r requirements.txt
 python server.py
 ```
 
-Open [RecallLens](http://127.0.0.1:5000/). The server saves cases and evidence in `instance/recall.sqlite3`. Refreshing the tab restores the current investigation. The server is designed for local demo use.
+Open [RecallLens](http://127.0.0.1:5000/). By default the server saves cases and evidence in `instance/recall.sqlite3`. Refreshing the tab restores the current investigation. For account-specific storage and sign-in, see [Supabase setup](docs/supabase.md).
 
 Opening `index.html` directly also runs the original offline demo with in-memory cases.
 
@@ -23,7 +23,7 @@ Choose **New case** to enter a known number of affected runs and up to 16 produc
 
 The dashboard currently accepts known run counts and fixed dispatch origins. The [backend API](docs/backend.md) also supports unknown origins, ingredient quantity bounds, unreadable documents, and a two-record retrieval plan.
 
-Run the checks with `python -m unittest discover -s tests -v`.
+Run the checks with `python -m unittest discover -s tests -v`. Install `pgserver==0.1.4` for the additional isolated PostgreSQL tests.
 
 ## The first investigation
 

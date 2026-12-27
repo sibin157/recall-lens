@@ -67,35 +67,9 @@ def enumerate_histories(case: Case, evidence: list[Evidence]):
                 raise Conflict("Invalid shipment origin")
             sources[sid] = list(answer)
 
-    shipments = sorted(case.shipments, key=lambda s: (len(sources[s.id]), -s.packets))
-    available = {r.id: r.capacity for r in case.runs}
-    origins = {}
-    histories = []
-    nodes = 0
-
-    def assign(index, amounts, answers):
-        nonlocal nodes
-        nodes += 1
-        if nodes > 300_000 or len(histories) >= 50_000:
-            raise SearchLimit("Too many possible routes. Add verified constraints before retrying.")
-        if index == len(shipments):
-            exposed = frozenset(sid for sid, origin in origins.items() if origin in amounts)
-            histories.append(History(amounts, origins.copy(), exposed, answers.copy()))
-            return
-        shipment = shipments[index]
-        record = "dispatch:" + shipment.id
-        for origin in sources[shipment.id]:
-            capacity = available[origin]
-            if capacity is not None and capacity < shipment.packets:
-                continue
-            if capacity is not None:
-                available[origin] -= shipment.packets
-            origins[shipment.id] = origin
-            if record in records:
-                answers[record] = (origin,)
-            assign(index + 1, amounts, answers)
-            available[origin] = capacity
-
+    # Stock use and shipment capacity are independent constraints. Solve each
+    # once, then combine the feasible assignments instead of repeating a search.
+    stock = []
     for amounts in allocations(case):
         answers = {
             "mixer": tuple(sorted(amounts)),
@@ -103,9 +77,48 @@ def enumerate_histories(case: Case, evidence: list[Evidence]):
         }
         if any(known.get(key) and known[key] != value for key, value in answers.items()):
             continue
-        assign(0, amounts, answers)
-    if not histories:
+        stock.append((amounts, answers))
+        if len(stock) > 50_000:
+            raise SearchLimit("Too many affected run combinations. Add verified constraints before retrying.")
+    if not stock:
+        raise Conflict("No route satisfies the stock and record constraints")
+
+    shipments = sorted(case.shipments, key=lambda s: (len(sources[s.id]), -s.packets))
+    available = {r.id: r.capacity for r in case.runs}
+    origins = {}
+    assignments = []
+    nodes = 0
+
+    def assign(index):
+        nonlocal nodes
+        nodes += 1
+        if nodes > 300_000:
+            raise SearchLimit("Too many possible routes. Add verified constraints before retrying.")
+        if index == len(shipments):
+            if (len(assignments) + 1) * len(stock) > 50_000:
+                raise SearchLimit("Too many possible routes. Add verified constraints before retrying.")
+            answers = {record: (origins[record[9:]],) for record in records[2:]}
+            assignments.append((origins.copy(), answers))
+            return
+        shipment = shipments[index]
+        for origin in sources[shipment.id]:
+            capacity = available[origin]
+            if capacity is not None and capacity < shipment.packets:
+                continue
+            if capacity is not None:
+                available[origin] -= shipment.packets
+            origins[shipment.id] = origin
+            assign(index + 1)
+            available[origin] = capacity
+
+    assign(0)
+    if not assignments:
         raise Conflict("No route satisfies the stock, capacity and record constraints")
+    histories = []
+    for amounts, stock_answers in stock:
+        for origins, dispatch_answers in assignments:
+            exposed = frozenset(sid for sid, origin in origins.items() if origin in amounts)
+            histories.append(History(amounts, origins, exposed, stock_answers | dispatch_answers))
     return histories, [record for record in records if record not in known]
 
 

@@ -17,6 +17,7 @@
         <button id="evidence" aria-pressed="false">Evidence log <span id="entries">0</span></button>
       </nav>
       <button id="new" class="outline"><span aria-hidden="true">＋</span> New case</button>
+      <button id="sign-out" hidden>Sign out</button>
     </div>
   </header>
   <main class="wrap">
@@ -77,7 +78,18 @@
       <p id="instructions"></p>
       <div id="options"></div>
       <p id="error" role="alert"></p>
-      <div class="actions"><button type="button" class="plain cancel">Cancel</button><button class="primary">Apply evidence</button></div>
+      <p id="preview-result" aria-live="polite"></p>
+      <div class="actions"><button type="button" class="plain cancel">Cancel</button><button type="button" class="outline" id="preview">Preview</button><button class="primary">Apply evidence</button></div>
+    </form>
+  </dialog>
+  <dialog id="sign-in" aria-labelledby="sign-in-title">
+    <form id="login-form">
+      <h2 id="sign-in-title">Sign in to RecallLens</h2>
+      <p>Use your investigation account.</p>
+      <label>Email<input name="email" type="email" autocomplete="username" required></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+      <p id="login-error" role="alert"></p>
+      <div class="actions"><button class="primary">Sign in</button></div>
     </form>
   </dialog>
   <dialog id="case-dialog" aria-labelledby="case-title">

@@ -16,6 +16,8 @@ let activeRecord
 const offline = location.protocol === "file:"
 let storedCase
 let pending = false
+let auth
+let accessToken
 
 function caseDefinition(input) {
   return {
@@ -57,10 +59,19 @@ function fromServer(data) {
   }
 }
 
-async function requestCase(url, body) {
-  const response = await fetch(url, body ? {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
-  } : {})
+async function requestCase(url, body, download = false) {
+  const headers = {}
+  if (accessToken) headers.Authorization = "Bearer " + accessToken
+  if (body) headers["Content-Type"] = "application/json"
+  const response = await fetch(url, {
+    method: body ? "POST" : "GET", headers, body: body ? JSON.stringify(body) : undefined
+  })
+  if (response.status === 401 && auth) {
+    clearSession()
+    location.reload()
+    throw new Error("Sign in again to continue.")
+  }
+  if (download && response.ok) return response.blob()
   const data = await response.json()
   if (!response.ok) throw new Error(data.details?.[0]?.msg || data.error)
   return data
@@ -231,6 +242,8 @@ function openRecord(record) {
     ? "Select every run listed for " + current.lot + " in the complete mixer log."
     : "Select every shift listed for " + current.lot + " in the complete shift log."
   byId("error").textContent = ""
+  byId("preview-result").textContent = ""
+  byId("preview").hidden = offline
   const values = activeRecord === "mixer" ? current.runs.map(run => run.id)
     : [...new Set(current.runs.map(run => run.shift))].sort()
   byId("options").replaceChildren(...values.map(value => {
@@ -244,9 +257,28 @@ function openRecord(record) {
   byId("record-dialog").showModal()
 }
 
+function selectedValues() {
+  return Array.from(document.querySelectorAll("#options input:checked"), input => input.value)
+}
+
+byId("options").onchange = () => {
+  byId("preview-result").textContent = ""
+  byId("error").textContent = ""
+}
+byId("preview").onclick = () => runAction(async () => {
+  const values = selectedValues()
+  const data = await requestCase("/api/cases/" + storedCase.id + "/preview", {
+    revision: storedCase.revision, record: activeRecord, values
+  })
+  if (JSON.stringify(values) !== JSON.stringify(selectedValues())) return
+  const reduction = result.total - data.result.packets_in_scope
+  byId("preview-result").textContent = number(data.result.packets_in_scope) +
+    " packets would remain in scope. " + number(reduction) + " would be ruled out."
+}, "error")
+
 byId("record-form").onsubmit = event => {
   event.preventDefault()
-  const values = Array.from(document.querySelectorAll("#options input:checked"), input => input.value)
+  const values = selectedValues()
   const entry = { type: activeRecord, values }
   runAction(async () => {
     if (offline) {
@@ -310,9 +342,9 @@ byId("case-form").onsubmit = event => {
   }, "case-error")
 }
 
-byId("export").onclick = () => {
+byId("export").onclick = () => runAction(async () => {
   if (!offline) {
-    if (storedCase) location.assign("/api/cases/" + storedCase.id + "/distribution.csv")
+    if (storedCase) downloadCsv(await requestCase("/api/cases/" + storedCase.id + "/distribution.csv", null, true))
     return
   }
   const rows = [["Ingredient", "Ingredient lot", "Run", "Finished lot", "Destination", "Packets", "Exposure"]]
@@ -323,8 +355,12 @@ byId("export").onclick = () => {
     return '"' + prefix + text.replaceAll('"', '""') + '"'
   }
   const csv = rows.map(row => row.map(quote).join(",")).join("\r\n")
+  downloadCsv(new Blob(["\ufeff", csv], { type: "text/csv;charset=utf-8" }))
+})
+
+function downloadCsv(blob) {
   const link = element("a")
-  link.href = URL.createObjectURL(new Blob(["\ufeff", csv], { type: "text/csv;charset=utf-8" }))
+  link.href = URL.createObjectURL(blob)
   link.download = "recall-lens-distribution.csv"
   link.click()
   setTimeout(() => URL.revokeObjectURL(link.href), 1000)
@@ -347,8 +383,46 @@ byId("new").onclick = () => {
 }
 byId("reset").onclick = () => runAction(() => start(demo))
 for (const cancel of document.querySelectorAll(".cancel")) cancel.onclick = () => cancel.closest("dialog").close()
+function clearSession() {
+  sessionStorage.removeItem("recallToken")
+  sessionStorage.removeItem("recallCase")
+}
+
+byId("sign-out").onclick = () => {
+  clearSession()
+  location.reload()
+}
+
+byId("login-form").onsubmit = event => {
+  event.preventDefault()
+  runAction(async () => {
+    const credentials = Object.fromEntries(new FormData(event.target))
+    const response = await fetch(auth.url + "/auth/v1/token?grant_type=password", {
+      method: "POST", redirect: "error",
+      headers: { apikey: auth.key, "Content-Type": "application/json" },
+      body: JSON.stringify(credentials)
+    })
+    if (!response.ok) throw new Error("Sign-in failed. Check your account details.")
+    const session = await response.json()
+    if (!session.access_token) throw new Error("No access token returned.")
+    event.target.reset()
+    sessionStorage.setItem("recallToken", session.access_token)
+    location.reload()
+  }, "login-error")
+}
+
 runAction(async () => {
   if (offline) return start(demo)
+  auth = (await requestCase("/api/config")).supabase
+  if (auth) {
+    accessToken = sessionStorage.getItem("recallToken")
+    if (!accessToken) {
+      byId("sign-in").addEventListener("cancel", event => event.preventDefault())
+      byId("sign-in").showModal()
+      return
+    }
+    byId("sign-out").hidden = false
+  }
   const saved = JSON.parse(sessionStorage.getItem("recallCase"))
   if (!saved) return start(demo)
   const data = await requestCase("/api/cases/" + saved.id)

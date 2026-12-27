@@ -3,7 +3,9 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from recall.auth import SupabaseAuth
 from recall.models import Case
 from recall.solver import analyze
 from server import create_app
@@ -20,6 +22,18 @@ def example():
 
 
 class SolverTests(unittest.TestCase):
+    def test_large_fixed_dispatch_list_reuses_capacity_search(self):
+        case = example()
+        case["affected_count"] = 8
+        case["runs"] = [{"id": f"R{i}", "lot": f"F{i}", "shift": str(i % 2)}
+                        for i in range(16)]
+        case["shipments"] = [{"id": f"D{i}", "destination": "Kochi", "packets": 100,
+                              "candidates": [f"R{i % 16}"]} for i in range(64)]
+        result = analyze(Case(**case), [])
+        self.assertEqual(result["history_count"], 12870)
+        self.assertEqual(result["packets_in_scope"], 6400)
+        self.assertEqual(result["ranking"][0]["worst_packets"], 3200)
+
     def test_adaptive_plan_changes_the_second_record(self):
         path = Path(__file__).resolve().parents[1] / "examples" / "ambiguous-dispatch.json"
         result = analyze(Case.model_validate_json(path.read_text()), [])
@@ -118,6 +132,31 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(undone["revision"], 3)
         self.assertEqual(undone["result"], first.json["result"])
         self.assertEqual(len(undone["events"]), 3)
+
+    def test_preview_has_no_side_effects(self):
+        before = self.client.get(self.url).json
+        entry = {"revision": 0, "record": "mixer", "values": ["R2"]}
+        preview = self.client.post(self.url + "/preview", json=entry)
+        self.assertEqual(preview.json["result"]["packets_in_scope"], 2500)
+        self.assertEqual(self.client.get(self.url).json, before)
+        saved = self.client.post(self.url + "/evidence", json=entry)
+        self.assertEqual(saved.json["result"], preview.json["result"])
+        self.assertEqual(self.client.post(self.url + "/preview", json=entry).status_code, 409)
+
+    @patch("recall.auth.requests.get")
+    def test_supabase_requires_verified_identity(self, get_user):
+        auth = SupabaseAuth("https://example.supabase.co", "sb_publishable_test")
+        client = create_app(self.db, auth=auth).test_client()
+        self.assertEqual(client.get(self.url).status_code, 401)
+        headers = {"Authorization": "Bearer test-token"}
+        get_user.return_value.status_code = 401
+        self.assertEqual(client.get(self.url, headers=headers).status_code, 401)
+        get_user.return_value.status_code = 200
+        get_user.return_value.json.return_value = {"id": "invalid"}
+        self.assertEqual(client.get(self.url, headers=headers).status_code, 503)
+        get_user.return_value.json.return_value = {"id": "a3b40c11-174e-45d3-8c8c-6044bded4611"}
+        self.assertEqual(client.get(self.url, headers=headers).status_code, 200)
+        self.assertEqual(get_user.call_args.kwargs["headers"]["Authorization"], "Bearer test-token")
 
     def test_invalid_or_infeasible_input_does_not_create_cases(self):
         for field, value in [("affected_count", True), ("affected_count", 5), ("consumed_grams", 0)]:

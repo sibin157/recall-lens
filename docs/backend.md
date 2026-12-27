@@ -28,6 +28,7 @@ Eight histories fit the initial records. The mixer log reduces the scope from 10
 | GET | `/api/cases` | List saved investigations |
 | GET | `/api/cases/{id}` | Retrieve the case, events, active evidence and analysis |
 | POST | `/api/cases/{id}/evidence` | Submit a record with the current revision |
+| POST | `/api/cases/{id}/preview` | Test the same payload without saving it or advancing the revision |
 | POST | `/api/cases/{id}/undo` | Undo the last active entry with `{"revision":2}` |
 | GET | `/api/cases/{id}/distribution.csv` | Export the current in-scope shipments |
 
