@@ -1,58 +1,61 @@
 # RecallLens
 
-**Openverse hackathon · Local investigation app**
+**OpenVerse '26 Hackathon · Constraint-Solving Food Recall Decision Support**
 
-Which missing factory record should a food safety officer retrieve first?
+Which missing factory record should a food safety officer retrieve first—and how can QA teams avoid over-recalling safe stock without ever risking a false negative?
 
-RecallLens is a web app for investigators tracing a suspect ingredient lot through production runs and dispatches. It keeps every shipment that could contain the ingredient in view, shows how different histories fit the same evidence, and ranks missing records by how much they can narrow the investigation in the worst case.
+RecallLens models incomplete factory floor records (shift registers, batch mixer sheets, dispatch gate passes, CIP cleaning logs, and rework sheets) in **Google OR-Tools CP-SAT**, prioritizes missing documents by **guaranteed packets narrowed per minute of retrieval effort**, diagnoses contradictory paperwork via **Minimal Unsatisfiable Core (MUS)** proofs, schedules **1–3 parallel QA investigators**, and publishes a live **QR-linked shopkeeper verification portal** (`/check`).
 
-## Run locally
+## Quick Start (Local)
 
-With Python 3.10 or newer, run the following commands in the project folder.
+With Python 3.10+ (3.12 recommended):
 
-```sh
-python -m pip install -r requirements.txt
-python server.py
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe server.py
 ```
 
-Open [RecallLens](http://127.0.0.1:5000/). By default the server saves cases and evidence in `instance/recall.sqlite3`. Refreshing the tab restores the current investigation. For account-specific storage and sign-in, see [Supabase setup](docs/supabase.md).
+Open **http://127.0.0.1:5000/**.
 
-Opening `index.html` directly also runs the original offline demo with in-memory cases.
+- SQLite storage lives in `instance/recall.sqlite3`. For account-scoped persistence and auth, configure Supabase using [docs/supabase.md](docs/supabase.md).
+- Shopkeeper public lookup UI runs at **http://127.0.0.1:5000/check**.
 
-Choose **New case** to enter a known number of affected runs and up to 16 production runs. Use one line per dispatch in the format `R1, Morning, F101, Kochi, 2500`. Repeat the run ID for split shipments. Use consistent IDs and shift names, with one finished lot per run.
+## Production Deployment
 
-The dashboard currently accepts known run counts and fixed dispatch origins. The [backend API](docs/backend.md) also supports unknown origins, ingredient quantity bounds, unreadable documents, and a two-record retrieval plan.
+A `Procfile` is included for Render / Railway / Heroku-style platforms:
 
-Run the checks with `python -m unittest discover -s tests -v`. Install `pgserver==0.1.4` for the additional isolated PostgreSQL tests.
+```sh
+gunicorn server:app --bind 0.0.0.0:$PORT --workers 2 --threads 4
+```
 
-## The first investigation
+### Environment Variables (`.env`)
 
-A factory shipped four runs of 2,500 packets each. Stock reconciliation establishes that exactly one run used spice lot S17. The dispatch register is intact, but the shift and mixer logs are missing.
+| Variable | Required | Default | Purpose |
+| --- | --- | --- | --- |
+| `HOST` | No | `127.0.0.1` | Bind host for `python server.py` |
+| `PORT` | No | `5000` | Bind port for `python server.py` |
+| `GEMINI_API_KEY` | No | *(empty)* | Enables Gemini Vision extraction on handwritten/photo paperwork; falls back to offline PDF/PNG/regex parsing when unset |
+| `GEMINI_MODEL` | No | `gemini-2.5-flash` | Gemini model used for Vision paperwork capture |
+| `SUPABASE_URL` / `SUPABASE_PUBLISHABLE_KEY` / `SUPABASE_DB_URL` | No | *(empty)* | Optional Supabase Auth + PostgreSQL persistence |
 
-| Run | Shift | Destination | Packets |
-| --- | --- | --- | ---: |
-| R1 | Morning | Kochi | 2,500 |
-| R2 | Morning | Chennai | 2,500 |
-| R3 | Afternoon | Bengaluru | 2,500 |
-| R4 | Afternoon | Hyderabad | 2,500 |
+## Key Capabilities & Pre-Loaded Scenarios
 
-All 10,000 packets are initially in scope. One valid history puts S17 in R1 and another puts it in R2. Both fit the same paperwork. The investigator needs to consider R3 and R4 too.
+1. **OR-Tools CP-SAT + Zero-False-Negative Certification**: Separates `direct_used[r]` (where mass balance applies) from transitive `contaminated[r]` (direct OR CIP residue carryover OR rework loops), and independently certifies exclusions via `verify_shipment_reachability_cpsat`.
+2. **Time-Weighted Minimax & Parallel QA Scheduling**: Ranks records by `(CurrentScope - W(R)) / RetrievalTime(R)` (`pkts/min`), and schedules **1–3 QA staff** in parallel using exact outcome signature grouping (`pkts / wall_clock_min`).
+3. **MUS Conflict Diagnosis (`POST /api/diagnose`)**: Uses OR-Tools CP-SAT assumptions + deletion-based shrinking to pinpoint the minimal set of contradicting records or physical rules.
+4. **Vision-AI Paperwork Capture (`POST /api/paperwork/extract`)**: Supports photo/PDF/text uploads up to 5 MB with per-field confidence bars and a mandatory 1-click human verification gate.
+5. **Targeted Recall Notice, ₹ Financial Impact & Live `/check` Portal**: Generates FSSAI Reg. 6 / Schedule I alerts with offline inline SVG QR codes (`segno`), live `QUARANTINE_NOW` / `HOLD_VERIFY` / `CLEARED_SAFE` shopkeeper verdicts, and `₹` stock spared counters.
+6. **4 Pre-Loaded Factory Scenarios**:
+   - **1 · Spice Mix · Lot S17** (PRD baseline: Mixer vs. Shift)
+   - **2 · Mustard Oil · Lot M42** (5-min ERP Shift Export vs. 45-min Cold-Storage Binder)
+   - **3 · Milk Powder · Lot P09** (Mass-balance + capacity-coupled ambiguous dispatches)
+   - **4 · Peanut Masala Bar · Lot B88** (Flagship CIP carryover, rework loop, parallel QA scheduling, ₹16.8L stock valuation)
 
-| Record to retrieve | What it reveals | Largest remaining scope | Guaranteed reduction |
-| --- | --- | ---: | ---: |
-| Shift log | Morning or afternoon | 5,000 | 5,000 |
-| Mixer log | Exact run ID | 2,500 | 7,500 |
+## Tests
 
-**Retrieve the mixer log first.** If it identifies R2, the remaining scope is the 2,500 packets sent to Chennai. If it is unavailable, a morning shift entry still narrows the list to Kochi and Chennai.
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
 
-## Demo walkthrough
-
-1. Open the synthetic factory case for S17.
-2. Inspect the distribution list and compare two possible routes from ingredient lot to recipient.
-3. Open the record ranking and inspect the packet counts for every possible answer.
-4. Enter the morning shift, then enter R2 in the mixer log. Export the distribution list for review.
-5. Use **Evidence log** to undo the latest entry or **Reset demo** to start again.
-
-The guarantee depends on the accuracy of the records, the completeness of the modeled routes and the information each document can actually reveal. A missing route or an unresolved contradiction should trigger review before any shipment is excluded.
-
-[Research, assumptions and validation plan](docs/research.md)
+See [docs/backend.md](docs/backend.md) for full API endpoints and payload contracts, and [docs/research.md](docs/research.md) for FSSAI regulatory alignment.

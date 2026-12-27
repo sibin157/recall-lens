@@ -8,8 +8,9 @@ from unittest.mock import patch
 
 from recall.auth import SupabaseAuth
 from recall.models import Case, Evidence
-from recall.paperwork import build_sample_pdf
-from recall.solver import analyze, verify_shipment_reachability_cpsat
+from recall.paperwork import build_sample_pdf, parse_paperwork
+from recall.scenarios import get_scenario
+from recall.solver import analyze, diagnose_conflict_mus, verify_shipment_reachability_cpsat
 from server import create_app
 
 
@@ -220,7 +221,7 @@ class ApiTests(unittest.TestCase):
         scenarios_resp = self.client.get("/api/scenarios")
         self.assertEqual(scenarios_resp.status_code, 200)
         scenarios = scenarios_resp.json["scenarios"]
-        self.assertEqual(len(scenarios), 3)
+        self.assertEqual(len(scenarios), 4)
 
         # /api/analyze & /api/reveal on scenario 2 (time-weighted showcase)
         sc2_case = scenarios[1]["case"]
@@ -287,6 +288,195 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(mp_resp.status_code, 200)
         self.assertEqual(mp_resp.json["suggested_values"], ["R3"])
 
-        for asset in ("/", "/app.js", "/style.css", "/solver.js"):
+        for asset in ("/", "/app.js", "/style.css", "/solver.js", "/check", "/check.html"):
             with self.client.get(asset) as resp:
                 self.assertEqual(resp.status_code, 200)
+
+    def test_cip_and_rework_propagation_mass_balance_and_cycle_validation(self):
+        # Cycle detection returns 422 on API and ValueError on Case
+        cyclic = example()
+        cyclic["cip_edges"] = [
+            {"edge_id": "c1", "mixer_id": "MX-1", "from_run_id": "R1", "to_run_id": "R2"},
+        ]
+        cyclic["rework_edges"] = [
+            {"edge_id": "rw1", "from_run_id": "R2", "to_run_id": "R1"},
+        ]
+        self.assertEqual(self.client.post("/api/cases", json=cyclic).status_code, 422)
+
+        # Scenario 4: Peanut Masala Bar Lot B88 with CIP + Rework + mass balance on direct_used only
+        sc4 = get_scenario("peanut-bar-b88")["case"]
+        case_obj = Case(**sc4)
+        case_grams = case_obj.model_copy(update={
+            "affected_count": None,
+            "consumed_grams": 500,
+            "runs": [r.model_copy(update={"min_grams": 500, "max_grams": 500}) for r in case_obj.runs],
+        })
+        ev_direct = [
+            Evidence(revision=0, record="mixer", values=["R1"]),
+            Evidence(revision=1, record="dispatch:D1", values=["R1"]),
+            Evidence(revision=2, record="dispatch:D3", values=["R3"]),
+        ]
+        # With R1 direct and CIP uncleaned R1->R3, active rework R3->R5:
+        ev_carry = ev_direct + [
+            Evidence(revision=3, record="cip:cip_A_1_3", values=["not_cleaned"]),
+            Evidence(revision=4, record="rework:rw_3_5", values=["reworked"]),
+        ]
+        res = analyze(case_grams, ev_carry)
+        exposed_ids = {row["id"] for row in res["distribution"]}
+        self.assertEqual(exposed_ids, {"D1", "D3", "D5"})
+        # Direct mass balance stays 500g even though R3 and R5 are contaminated via carryover/rework
+        for w in res["histories"]:
+            self.assertEqual(sum(w["affected_runs"].values()), 500)
+            self.assertEqual(w["contaminated_runs"], ["R1", "R3", "R5"])
+        reachable = verify_shipment_reachability_cpsat(case_grams, ev_carry)
+        self.assertEqual({sid for sid, ok in reachable.items() if ok}, exposed_ids)
+
+        # Cleaned CIP on R1->R3 blocks carryover to D3 and rework to D5
+        ev_cleaned = ev_direct + [
+            Evidence(revision=3, record="cip:cip_A_1_3", values=["cleaned"]),
+        ]
+        res_clean = analyze(case_grams, ev_cleaned)
+        self.assertEqual({row["id"] for row in res_clean["distribution"]}, {"D1"})
+
+    def test_mus_conflict_diagnosis_is_minimal_and_returned_on_conflict(self):
+        sc4 = get_scenario("peanut-bar-b88")["case"]
+        case_obj = Case(**sc4)
+        ev = [Evidence(revision=0, record="shift", values=["Morning"])]
+        proposed = Evidence(revision=1, record="mixer", values=["R5"])  # R5 is Night
+        diag = diagnose_conflict_mus(case_obj, ev, proposed_record=proposed)
+        self.assertEqual(diag["status"], "conflict")
+        self.assertTrue(diag["is_minimal"])
+        core_records = {item.get("record") for item in diag["conflicting_items"]}
+        self.assertTrue({"shift", "mixer"} <= core_records)
+
+        # Dropping any evidence item from the minimal core restores feasibility
+        self.assertEqual(diagnose_conflict_mus(case_obj, [proposed])["status"], "feasible")
+        self.assertEqual(diagnose_conflict_mus(case_obj, ev)["status"], "feasible")
+
+        # HTTP /api/diagnose and 409 enrichment on /api/reveal
+        diag_resp = self.client.post("/api/diagnose", json={
+            "case": sc4,
+            "evidence": [{"record": "shift", "values": ["Morning"]}],
+            "proposed_record": {"record": "mixer", "values": ["R5"]},
+        })
+        self.assertEqual(diag_resp.status_code, 200)
+        self.assertTrue(diag_resp.json["is_minimal"])
+
+        rev_conflict = self.client.post("/api/reveal", json={
+            "case": sc4,
+            "evidence": [{"record": "shift", "values": ["Morning"]}],
+            "record": "mixer",
+            "values": ["R5"],
+        })
+        self.assertEqual(rev_conflict.status_code, 409)
+        self.assertIn("conflict_diagnosis", rev_conflict.json)
+
+    def test_parallel_scheduling_and_financial_impact_on_scenario_4(self):
+        sc4 = get_scenario("peanut-bar-b88")["case"]
+        case_obj = Case(**sc4)
+        res2 = analyze(case_obj, [], staff_count=2)
+        pp = res2["parallel_plan"]
+        self.assertIsNotNone(pp)
+        self.assertEqual(pp["staff_count"], 2)
+        self.assertEqual(len(pp["assignments"]), 2)
+        expected_wall = max(a["retrieval_time_min"] for a in pp["assignments"])
+        self.assertEqual(pp["wall_clock_min"], expected_wall)
+
+        # Verify signature-grouping matches brute-force outcome enumeration for that bundle
+        from collections import defaultdict
+        from recall.solver import enumerate_histories
+        histories, _ = enumerate_histories(case_obj, [])
+        bundle = [a["record"] for a in pp["assignments"]]
+        weights = {s.id: s.packets for s in case_obj.shipments}
+        groups = defaultdict(set)
+        for h in histories:
+            sig = tuple(h.answers[r] for r in bundle)
+            groups[sig].update(h.exposed)
+        brute_worst = max(sum(weights[sid] for sid in ex) for ex in groups.values())
+        self.assertEqual(pp["worst_case_packets"], brute_worst)
+
+        # Staff count = 3
+        res3 = analyze(case_obj, [], staff_count=3)
+        self.assertEqual(res3["parallel_plan"]["staff_count"], 3)
+
+        # Financial impact sum invariant
+        res_narrow = analyze(case_obj, [Evidence(revision=0, record="shift", values=["Morning"])])
+        fin = res_narrow["financial_impact"]
+        self.assertAlmostEqual(
+            fin["confirmed_risk_inr"] + fin["possible_risk_inr"] + fin["spared_value_inr"],
+            fin["total_value_inr"],
+            places=2,
+        )
+
+    def test_vision_paperwork_fallback_and_mocked_vision_llm(self):
+        sc4 = get_scenario("peanut-bar-b88")["case"]
+        case_obj = Case(**sc4)
+        with patch.dict("os.environ", {"GEMINI_API_KEY": ""}, clear=False):
+            fb = parse_paperwork(case_obj, filename="cip-note.txt", text_override="CIP LOG cip_A_1_3 STATUS: CLEANED LOT B88")
+            self.assertEqual(fb["extraction_engine"], "regex_fallback")
+            self.assertTrue(fb["requires_human_verification"])
+            self.assertEqual(fb["record_type"], "cip")
+            self.assertEqual(fb["record_key"], "cip:cip_A_1_3")
+            self.assertEqual(fb["proposed_value"], ["cleaned"])
+
+        mock_payload = {
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": json.dumps({
+                            "record_type": "cip",
+                            "target_id": "cip_A_1_3",
+                            "record_key": "cip:cip_A_1_3",
+                            "proposed_value": ["not_cleaned"],
+                            "detected_lot": "B88",
+                            "fields": [{"name": "cip_status", "value": "not_cleaned", "confidence": 0.62, "note": "smudged"}],
+                            "raw_transcript": "CIP A 1->3 skipped wash",
+                            "warnings": ["Smudged ink near timestamp"],
+                        })
+                    }]
+                }
+            }]
+        }
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}, clear=False):
+            with patch("recall.paperwork.requests.post") as post_mock:
+                post_mock.return_value.status_code = 200
+                post_mock.return_value.json.return_value = mock_payload
+                vis = parse_paperwork(case_obj, filename="photo.jpg", raw_bytes=b"\xff\xd8\xff\xe0fakejpg")
+                self.assertEqual(vis["extraction_engine"], "vision_llm")
+                self.assertTrue(vis["requires_human_verification"])
+                self.assertEqual(vis["record_key"], "cip:cip_A_1_3")
+                self.assertEqual(vis["proposed_value"], ["not_cleaned"])
+                self.assertEqual(vis["confidence"], "manual_review")
+                self.assertTrue(vis["warnings"])
+
+    def test_public_shopkeeper_check_and_offline_qr_svg(self):
+        sc4 = get_scenario("peanut-bar-b88")["case"]
+        created = self.client.post("/api/cases", json=sc4)
+        self.assertEqual(created.status_code, 201)
+        cid = created.json["id"]
+        share_code = created.json["share_code"]
+
+        # Reveal R1 direct + D1 from R1; leave cip_A_1_3 open -> D1 QUARANTINE_NOW, D3/D4 HOLD_VERIFY, D5/D6 CLEARED_SAFE (Wait: if cip_A_1_3 open, R3 can propagate via rw_3_5 to D5; so D6 is CLEARED_SAFE!)
+        r1 = self.client.post(f"/api/cases/{cid}/evidence", json={"revision": 0, "record": "mixer", "values": ["R1"]})
+        self.assertEqual(r1.status_code, 200)
+        r2 = self.client.post(f"/api/cases/{cid}/evidence", json={"revision": 1, "record": "dispatch:D1", "values": ["R1"]})
+        self.assertEqual(r2.status_code, 200)
+
+        # D1 is QUARANTINE_NOW, D3 is HOLD_VERIFY (cip_A_1_3 open), D6 is CLEARED_SAFE
+        chk_d1 = self.client.get(f"/api/check?code={share_code}&lot=D1").json
+        self.assertEqual(chk_d1["verdict"]["status"], "QUARANTINE_NOW")
+        chk_d3 = self.client.get(f"/api/check?code={share_code}&lot=D3").json
+        self.assertEqual(chk_d3["verdict"]["status"], "HOLD_VERIFY")
+        chk_d6 = self.client.get(f"/api/check?code={share_code}&lot=D6").json
+        self.assertEqual(chk_d6["verdict"]["status"], "CLEARED_SAFE")
+        self.assertTrue(chk_d6["verdict"]["zero_fn_verified"])
+
+        # Ensure zero private contact fields leak in /api/check
+        raw_check = json.dumps(chk_d1)
+        for pii in ("recipient", "address", "phone", "Deccan NutriMart", "+91-20"):
+            self.assertNotIn(pii, raw_check)
+
+        # Verify offline SVG QR code generated inside /notice
+        notice = self.client.get(f"/api/cases/{cid}/notice").json
+        self.assertIn("<svg", notice["qr_svg"])
+        self.assertIn(f"/check?code={share_code}", notice["check_url"])

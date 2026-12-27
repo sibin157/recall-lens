@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>RecallLens · Food Recall Evidence Optimizer</title>
-  <link rel="stylesheet" href="style.css?v=2">
-  <script defer src="solver.js?v=2"></script>
-  <script defer src="app.js?v=2"></script>
+  <link rel="stylesheet" href="style.css?v=3">
+  <script defer src="solver.js?v=3"></script>
+  <script defer src="app.js?v=3"></script>
 </head>
 <body>
   <header>
@@ -23,6 +23,7 @@
         <button id="benchmark-tab" aria-pressed="false">50-Trial Benchmark</button>
       </nav>
       <div class="bar-actions">
+        <a href="/check" target="_blank" rel="noopener" class="outline link-btn" id="shopkeeper-link">Shopkeeper /check ↗</a>
         <button id="new" class="outline"><span aria-hidden="true">＋</span> New / Upload</button>
         <button id="sign-out" hidden>Sign out</button>
       </div>
@@ -40,6 +41,7 @@
       </div>
       <div class="actions">
         <button id="reset" class="plain">Reset demo</button>
+        <button id="test-mus" class="outline" title="Trigger a Minimal Unsatisfiable Core conflict proof">Test Contradictory Record</button>
         <button id="open-paperwork" class="outline"><span aria-hidden="true">📄</span> Upload Paperwork</button>
         <button id="open-notice" class="outline"><span aria-hidden="true">📢</span> Recall Notice</button>
         <button id="export" class="outline"><span aria-hidden="true">↓</span> Export CSV</button>
@@ -47,8 +49,27 @@
     </div>
 
     <p id="service-error" role="alert" hidden></p>
+    <section id="conflict-diagnosis" class="mus-card" hidden aria-live="polite"></section>
 
     <div id="dashboard">
+      <div class="financial-strip" id="financial-strip">
+        <div class="fin-card fin-spared">
+          <span class="fin-label">Safe Stock Spared</span>
+          <strong id="fin-spared-val" class="fin-value">₹0</strong>
+          <small id="fin-spared-pct">0% of batch value saved</small>
+        </div>
+        <div class="fin-card fin-risk">
+          <span class="fin-label">Value At Risk</span>
+          <strong id="fin-risk-val" class="fin-value">₹0</strong>
+          <small id="fin-risk-split">Confirmed ₹0 · Possible ₹0</small>
+        </div>
+        <div class="fin-card fin-total">
+          <span class="fin-label">Total Modeled Dispatch Value</span>
+          <strong id="fin-total-val" class="fin-value">₹0</strong>
+          <small id="fin-unit-val">₹50 / packet</small>
+        </div>
+      </div>
+
       <div class="grid">
         <section class="scope">
           <div class="panel-head">
@@ -84,13 +105,24 @@
         </section>
 
         <section class="records">
-          <div class="panel-head">
+          <div class="panel-head records-head">
             <h2>Missing records <span id="missing"></span></h2>
-            <div class="segmented" role="group" aria-label="Ranking mode">
-              <button id="rank-priority" class="seg-btn active" type="button" title="Packets narrowed per minute of retrieval effort">Time-weighted</button>
-              <button id="rank-scope" class="seg-btn" type="button" title="Raw worst-case packets remaining">Raw scope</button>
+            <div class="records-controls">
+              <div class="staff-control" role="group" aria-label="QA Staff Available">
+                <span class="staff-lbl">QA Staff:</span>
+                <div class="segmented">
+                  <button id="staff-1" class="seg-btn active" type="button">1</button>
+                  <button id="staff-2" class="seg-btn" type="button">2</button>
+                  <button id="staff-3" class="seg-btn" type="button">3</button>
+                </div>
+              </div>
+              <div class="segmented" role="group" aria-label="Ranking mode">
+                <button id="rank-priority" class="seg-btn active" type="button" title="Packets narrowed per minute of retrieval effort">Time-weighted</button>
+                <button id="rank-scope" class="seg-btn" type="button" title="Raw worst-case packets remaining">Raw scope</button>
+              </div>
             </div>
           </div>
+          <div id="parallel-banner" class="parallel-banner" hidden></div>
           <div id="adaptive-banner" class="adaptive-banner" hidden></div>
           <div id="ranking"></div>
         </section>
@@ -100,7 +132,7 @@
         <div class="panel-head">
           <div>
             <h2 id="route-title">Competing histories · Flow graph</h2>
-            <span class="subnote" id="route-subtitle">Ingredient Batch → Mixer / Production Run → City Shipment</span>
+            <span class="subnote" id="route-subtitle">Ingredient Batch → Mixer / Production Run (CIP &amp; Rework) → City Shipment</span>
           </div>
           <div class="route-controls">
             <div class="segmented" role="group" aria-label="History view mode">
@@ -125,7 +157,7 @@
       <div class="panel-head">
         <div>
           <h2>Judge Adversarial Mode · Hide Random Records &amp; Test</h2>
-          <span class="subnote">Plants a valid secret ground-truth history, hides factory logs, and verifies 0% false negatives live.</span>
+          <span class="subnote">Plants a valid secret ground-truth history, hides factory logs (including CIP/rework), and verifies 0% false negatives live.</span>
         </div>
         <div class="actions">
           <select id="adv-scenario" aria-label="Adversarial test scenario"></select>
@@ -144,6 +176,7 @@
           <span class="subnote">Evaluates OR-Tools CP-SAT time-weighted minimax against chronological and random document lookup.</span>
         </div>
         <div class="actions">
+          <label class="inline-label"><input id="bench-cip" type="checkbox"> Include CIP &amp; Rework</label>
           <label class="inline-label">Trials <input id="bench-trials" type="number" min="10" max="200" value="50"></label>
           <label class="inline-label">Seed <input id="bench-seed" type="number" min="1" max="99999" value="42"></label>
           <button id="bench-run" class="primary" type="button">Run 50-Trial Benchmark</button>
@@ -154,7 +187,7 @@
       </div>
     </section>
 
-    <footer>Scope guarantees zero false negatives within the modeled runs, capacities, and dispatch candidates. Review unreadable logs and potential rework/carryover before excluding shipments.</footer>
+    <footer>Scope guarantees zero false negatives within the modeled runs, CIP carryover, rework edges, capacities, and dispatch candidates.</footer>
   </main>
 
   <dialog id="record-dialog" aria-labelledby="record-title">
@@ -167,6 +200,7 @@
         <span>Document is illegible or missing (preserves all feasible histories)</span>
       </label>
       <p id="error" role="alert"></p>
+      <div id="dialog-mus" class="mus-inline" hidden></div>
       <p id="preview-result" aria-live="polite"></p>
       <div class="actions">
         <button type="button" class="plain cancel">Cancel</button>
@@ -178,28 +212,33 @@
 
   <dialog id="paperwork-dialog" aria-labelledby="paperwork-title">
     <form id="paperwork-form">
-      <h2 id="paperwork-title">Messy Paperwork Capture · 1-Click Verification Gate</h2>
-      <p>Upload a photo, PDF, or text scan of a newly found mixer, shift, or dispatch sheet. RecallLens extracts candidate fields and requires human confirmation before modifying the CP-SAT model.</p>
+      <h2 id="paperwork-title">Vision-AI Paperwork Capture · 1-Click Verification Gate</h2>
+      <p>Snap or upload a messy shift, mixer, dispatch, CIP, or rework sheet (up to 5 MB). Uses Gemini Vision when configured with automatic offline regex fallback, and always requires human verification before touching the solver.</p>
       <div class="demo-samples">
         <button type="button" class="outline" id="sample-mixer-pdf">Try Sample Mixer PDF</button>
         <button type="button" class="outline" id="sample-shift-scan">Try Sample Shift Log</button>
+        <button type="button" class="outline" id="sample-cip-scan" hidden>Try Sample CIP Sensor</button>
       </div>
-      <label>Upload scan (PDF, PNG/JPG, or TXT)
-        <input type="file" id="paperwork-file" accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.csv">
+      <label>Capture / upload photo, PDF, or text scan
+        <input type="file" id="paperwork-file" accept="image/*,application/pdf,.txt,.csv" capture="environment">
       </label>
       <label>Or paste handwritten / OCR text excerpt
-        <textarea id="paperwork-text" rows="3" placeholder="e.g., MIXER LOG · BATCH S17 · RUN R2 · 1000 g"></textarea>
+        <textarea id="paperwork-text" rows="3" placeholder="e.g., CIP SENSOR MIXER A · cip_A_1_2 · STATUS: CLEANED"></textarea>
       </label>
       <div id="paperwork-preview-wrap" hidden>
         <img id="paperwork-img-preview" alt="Uploaded paperwork preview" hidden>
         <div id="paperwork-extracted" class="extracted-card"></div>
+        <div id="paperwork-warnings" class="pw-warnings" hidden></div>
+        <label>Target Record Key
+          <select id="paperwork-record-select"></select>
+        </label>
         <div id="paperwork-verify-options"></div>
       </div>
       <p id="paperwork-error" role="alert"></p>
       <div class="actions">
         <button type="button" class="plain cancel">Cancel</button>
         <button type="button" class="outline" id="paperwork-extract-btn">Extract Fields</button>
-        <button type="submit" class="primary" id="paperwork-commit-btn" disabled>Verify &amp; Apply to Model</button>
+        <button type="submit" class="primary" id="paperwork-commit-btn" disabled>Approve &amp; Feed to Solver</button>
       </div>
     </form>
   </dialog>
@@ -211,6 +250,14 @@
         <button type="button" class="plain cancel">Close</button>
       </div>
       <div id="notice-summary" class="notice-summary"></div>
+      <div class="notice-qr-row">
+        <div id="notice-qr-box" class="notice-qr-box"></div>
+        <div class="notice-qr-meta">
+          <strong>Live Shopkeeper Batch Verification QR</strong>
+          <p>Shopkeepers scan this offline SVG QR code to check whether their batch is <b>QUARANTINE</b>, <b>HOLD</b>, or <b>CLEARED SAFE</b> as evidence arrives.</p>
+          <a id="notice-check-link" href="/check" target="_blank" rel="noopener" class="outline link-btn">Open Shopkeeper /check Page ↗</a>
+        </div>
+      </div>
       <pre id="notice-text" class="notice-pre"></pre>
       <div class="actions">
         <button type="button" class="outline" id="notice-copy">Copy Notice</button>
