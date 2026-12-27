@@ -21,11 +21,35 @@ Opening `index.html` directly also runs the original offline demo with in-memory
 
 Choose **New case** to enter a known number of affected runs and up to 16 production runs. Use one line per dispatch in the format `R1, Morning, F101, Kochi, 2500`. Repeat the run ID for split shipments. Use consistent IDs and shift names, with one finished lot per run.
 
-The dashboard currently accepts known run counts and fixed dispatch origins. The [backend API](docs/backend.md) also supports unknown origins, ingredient quantity bounds, unreadable documents, and a two-record retrieval plan.
+For uncertain origins and ingredient quantities, use **New case → Import a case JSON file** with the [example case](examples/ambiguous-dispatch.json). The [backend guide](docs/backend.md) explains the fields.
 
 Run the checks with `python -m unittest discover -s tests -v`. Install `pgserver==0.1.4` for the additional isolated PostgreSQL tests.
 
-## The first investigation
+## Live demo
+
+The [default case](examples/ambiguous-dispatch.json) starts with 10,000 packets and eight feasible histories. It tracks one kilogram of spice lot S17. The two morning shipments could have come from either morning run. The afternoon shipments have the same ambiguity.
+
+1. Choose **Scan mixer log → Try wrong lot**. The model reads S99 and the server rejects the mismatch.
+2. Choose **Scan demo sheet**. RapidOCR reads S17 and R1. Check the highlighted fields and select **Verify and apply**. Kochi and Chennai remain in scope.
+3. Scan dispatch D1. The sheet identifies R2 as the source for Kochi. R2 only produced 2,500 packets, so it has no capacity left for Chennai. The solver identifies R1 as the source of Chennai's shipment.
+4. Verify the second sheet. Two histories still fit because the unrelated afternoon origins can swap. Both histories agree that the 2,500 packets sent to Chennai contain S17.
+5. Review the extracted fields in **Evidence log** and download the distribution list. Use **Reset demo** for a new investigation.
+
+Select a destination to see histories with and without exposure. The suggested second record changes if the mixer log reveals R3. Try that branch manually and scan the D3 demo sheet.
+
+## Document recognition
+
+The server runs [RapidOCR](https://github.com/RapidAI/RapidOCR) locally through ONNX Runtime. The demo sheets are synthetic JPEGs. For uploaded JPEG, PNG or WebP images, use a clear printed heading and one line per field. The upload limit is 6 MB including form data and the image limit is 16 megapixels.
+
+| Heading | Identifier | Value |
+| --- | --- | --- |
+| MIXER LOG | LOT: S17 | RUN: R1 |
+| SHIFT LOG | LOT: S17 | SHIFT: Morning |
+| DISPATCH LOG | DISPATCH: D1 | RUN: R2 |
+
+List multiple values on the same line, separated by commas. The scanner requires matching IDs and legible fields. A person must verify the entire record before applying it. For incomplete or unreadable documents, select **Enter manually → Unreadable** to preserve the scope. The app saves the matched text and file digest with accepted evidence. The image itself stays out of the database.
+
+## Original fixed-origin example
 
 A factory shipped four runs of 2,500 packets each. Stock reconciliation establishes that exactly one run used spice lot S17. The dispatch register is intact, but the shift and mixer logs are missing.
 
@@ -44,14 +68,6 @@ All 10,000 packets are initially in scope. One valid history puts S17 in R1 and 
 | Mixer log | Exact run ID | 2,500 | 7,500 |
 
 **Retrieve the mixer log first.** If it identifies R2, the remaining scope is the 2,500 packets sent to Chennai. If it is unavailable, a morning shift entry still narrows the list to Kochi and Chennai.
-
-## Demo walkthrough
-
-1. Open the synthetic factory case for S17.
-2. Inspect the distribution list and compare two possible routes from ingredient lot to recipient.
-3. Open the record ranking and inspect the packet counts for every possible answer.
-4. Enter the morning shift, then enter R2 in the mixer log. Export the distribution list for review.
-5. Use **Evidence log** to undo the latest entry or **Reset demo** to start again.
 
 The guarantee depends on the accuracy of the records, the completeness of the modeled routes and the information each document can actually reveal. A missing route or an unresolved contradiction should trigger review before any shipment is excluded.
 

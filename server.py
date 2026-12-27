@@ -1,19 +1,22 @@
 import csv
 import io
 import os
+import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from flask import Flask, Response, abort, g, request, send_from_directory
+from flask import Flask, Request, Response, abort, g, request, send_from_directory
 from dotenv import load_dotenv
 from pydantic import ValidationError
+from itsdangerous import BadSignature, URLSafeTimedSerializer
 from werkzeug.exceptions import HTTPException
 
 from recall.auth import SupabaseAuth
 from recall.models import Case, Evidence, Revision
 from recall.solver import Conflict, SearchLimit, analyze
 from recall.storage import LocalStore, SupabaseStore
+from recall.vision import ScanError, scan
 
 
 def active_entries(events):
@@ -55,9 +58,19 @@ def distribution_csv(case, result):
     return output.getvalue()
 
 
+class RecallRequest(Request):
+    @property
+    def max_content_length(self):
+        if self.endpoint == "scan_record":
+            return 6 * 1024 * 1024
+        return super().max_content_length
+
+
 def create_app(database=None, *, store=None, auth=None):
     app = Flask(__name__, static_folder=None)
+    app.request_class = RecallRequest
     app.config["MAX_CONTENT_LENGTH"] = 128 * 1024
+    receipts = URLSafeTimedSerializer(os.getenv("RECALL_SIGNING_KEY") or secrets.token_hex(32))
     if store is None:
         if database is None and os.getenv("SUPABASE_DB_URL"):
             auth = SupabaseAuth.configured()
@@ -95,6 +108,10 @@ def create_app(database=None, *, store=None, auth=None):
     def incomplete(error):
         return {"error": str(error), "code": "search_limit"}, 422
 
+    @app.errorhandler(ScanError)
+    def invalid_image(error):
+        return {"error": str(error)}, 422
+
     @app.errorhandler(HTTPException)
     def http_error(error):
         return {"error": error.description}, error.code
@@ -105,6 +122,13 @@ def create_app(database=None, *, store=None, auth=None):
         if name not in {"index.html", "style.css", "app.js", "solver.js"}:
             return {"error": "Not found"}, 404
         return send_from_directory(app.root_path, name)
+
+    @app.get("/examples/<name>")
+    def example(name):
+        if name not in {"ambiguous-dispatch.json", "mixer.jpg", "D1.jpg", "D3.jpg", "shift.jpg", "other.jpg"}:
+            abort(404)
+        folder = "examples" if name.endswith(".json") else "examples/records"
+        return send_from_directory(Path(app.root_path) / folder, name)
 
     def load(case_id):
         saved = store.load(g.owner, case_id)
@@ -134,13 +158,21 @@ def create_app(database=None, *, store=None, auth=None):
         offset = request.args.get("offset", 0, type=int)
         return snapshot(case_id, case, events, analyze(case, active_entries(events), offset))
 
-    def update(case_id, change, action, preview=False):
+    def update(case_id, change, action, preview=False, receipt=None):
         case, events = load(case_id)
         if change.revision != len(events):
             raise Conflict("This case changed. Reload it before submitting evidence.")
         event = {"action": action, "time": datetime.now(timezone.utc).isoformat()}
         if action == "apply":
             event["entry"] = change.model_dump()
+            if receipt:
+                try:
+                    proof = receipts.loads(receipt, max_age=900)
+                except BadSignature as exc:
+                    raise Conflict("The scan has expired or changed. Scan the record again.") from exc
+                if proof["case"] != case_id or proof["entry"] != event["entry"]:
+                    raise Conflict("The record differs from the scan. Scan it again or choose manual entry.")
+                event["source"] = proof["source"]
         elif not active_entries(events):
             raise Conflict("No evidence to undo")
         events.append(event)
@@ -150,13 +182,37 @@ def create_app(database=None, *, store=None, auth=None):
         store.append(g.owner, case_id, events)
         return snapshot(case_id, case, events, result)
 
+    @app.post("/api/cases/<case_id>/scan")
+    def scan_record(case_id):
+        case, events = load(case_id)
+        revision = request.form.get("revision", type=int)
+        record = request.form.get("record")
+        if revision != len(events):
+            raise Conflict("This case changed. Reload it before scanning.")
+        if record not in {r["record"] for r in analyze(case, active_entries(events))["ranking"]}:
+            raise Conflict("Select a missing record first.")
+        image = request.files.get("image")
+        if not image:
+            raise ScanError("Select an image to scan.")
+        result = scan(case, record, image.read())
+        entry = Evidence(revision=revision, record=record, values=result["values"])
+        preview = update(case_id, entry, "apply", preview=True)
+        source = {"engine": result["engine"], "sha256": result["sha256"],
+                  "fields": [line["text"] for line in result["lines"] if line.get("matched")]}
+        receipt = receipts.dumps({"case": case_id, "entry": entry.model_dump(), "source": source})
+        return {**result, "receipt": receipt, "preview": preview["result"]}
+
     @app.post("/api/cases/<case_id>/preview")
     def preview(case_id):
         return update(case_id, Evidence.model_validate(request.get_json()), "apply", preview=True)
 
     @app.post("/api/cases/<case_id>/evidence")
     def apply(case_id):
-        return update(case_id, Evidence.model_validate(request.get_json()), "apply")
+        payload = request.get_json()
+        receipt = payload.pop("receipt", None) if isinstance(payload, dict) else None
+        if receipt is not None and not isinstance(receipt, str):
+            raise ScanError("Invalid scan receipt")
+        return update(case_id, Evidence.model_validate(payload), "apply", receipt=receipt)
 
     @app.post("/api/cases/<case_id>/undo")
     def undo(case_id):

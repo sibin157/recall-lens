@@ -29,10 +29,15 @@ Eight histories fit the initial records. The mixer log reduces the scope from 10
 | GET | `/api/cases/{id}` | Retrieve the case, events, active evidence and analysis |
 | POST | `/api/cases/{id}/evidence` | Submit a record with the current revision |
 | POST | `/api/cases/{id}/preview` | Test the same payload without saving it or advancing the revision |
+| POST | `/api/cases/{id}/scan` | Read a document and preview its effect |
 | POST | `/api/cases/{id}/undo` | Undo the last active entry with `{"revision":2}` |
 | GET | `/api/cases/{id}/distribution.csv` | Export the current in-scope shipments |
 
 Each analysis includes the union of possible shipments, the packet total, and two example histories when available. Use `?offset=1` on the case endpoint to select another first history. For each possible shipment, the response also includes a history showing exposure and a history showing its absence. Confirmed exposure means the shipment contains the investigated lot in every modeled history.
+
+## Scanning a record
+
+Send a multipart request with `image`, `record` and `revision`. The response includes the extracted values, normalized image boxes, recognition scores, preview and a signed receipt. The score measures text recognition, not the probability of exposure. Review the original sheet and confirm completeness. Submit the same record, revision and values with the receipt to the evidence endpoint. The receipt binds the fields to the case and expires after 15 minutes. A changed entry, expired receipt or stale revision fails before the database update. Manual entries can omit the receipt.
 
 ## Input and assumptions
 

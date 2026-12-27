@@ -11,11 +11,12 @@
 <body>
   <header>
     <div class="wrap bar">
-      <div class="brand"><span class="lens" aria-hidden="true"></span>RecallLens</div>
+      <div class="brand"><span class="lens" aria-hidden="true"></span>Recall<span>Lens</span></div>
       <nav aria-label="Workspace">
-        <button id="investigation" aria-pressed="true">Investigation</button>
+        <button id="investigation" aria-pressed="true">Trace map</button>
         <button id="evidence" aria-pressed="false">Evidence log <span id="entries">0</span></button>
       </nav>
+      <button id="library" class="plain">Saved cases</button>
       <button id="new" class="outline"><span aria-hidden="true">＋</span> New case</button>
       <button id="sign-out" hidden>Sign out</button>
     </div>
@@ -28,7 +29,7 @@
         <p id="summary"></p>
       </div>
       <div class="actions">
-        <button id="reset" class="plain">Reset demo</button>
+        <button id="reset" class="plain">Start demo</button>
         <button id="export" class="outline"><span aria-hidden="true">↓</span> Export CSV</button>
       </div>
     </div>
@@ -37,7 +38,7 @@
       <div class="grid">
         <section class="scope">
           <div class="panel-head">
-            <h2>Distribution list</h2>
+            <h2>Exposure map</h2>
             <span class="tag" id="status"></span>
           </div>
           <div class="metrics" aria-live="polite">
@@ -45,19 +46,20 @@
             <div><strong id="shipments"></strong>Shipments</div>
             <div><strong id="histories"></strong>Possible histories</div>
           </div>
-          <div class="scroll">
-            <table>
-              <thead><tr><th>Run</th><th>Finished lot</th><th>Destination</th><th>Packets</th><th>Exposure</th></tr></thead>
-              <tbody id="rows"></tbody>
-            </table>
+          <div id="map">
+            <svg id="connections" aria-hidden="true"></svg>
+            <div class="origin"><span class="eyebrow">Ingredient</span><strong id="origin-lot"></strong><small id="stock"></small></div>
+            <div id="runs"></div>
+            <div id="destinations"></div>
           </div>
           <div class="foot" id="scope-note"></div>
         </section>
         <section class="records">
-          <div class="panel-head"><h2>Missing records</h2><span id="missing"></span></div>
+          <div class="panel-head"><h2>Next evidence</h2><span id="missing"></span></div>
           <div id="ranking"></div>
         </section>
       </div>
+      <section id="plan" hidden></section>
       <section class="routes">
         <div class="panel-head">
           <h2 id="route-title">Competing histories</h2>
@@ -65,13 +67,47 @@
         </div>
         <div id="paths"></div>
       </section>
+      <section class="distribution">
+        <div class="panel-head"><h2>Distribution list</h2></div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Dispatch</th><th>Possible runs</th><th>Finished lot</th><th>Destination</th><th>Packets</th><th>Exposure</th></tr></thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+      </section>
     </div>
     <section id="log" hidden>
       <div class="panel-head"><h2>Evidence log</h2></div>
       <div id="timeline"></div>
     </section>
-    <footer>Scope assumes complete dispatch data and verified run counts. Review missing routes and potential carryover before excluding shipments.</footer>
+    <footer>Scope depends on the supplied production and dispatch records. Review missing routes and potential carryover before excluding shipments.</footer>
   </main>
+  <dialog id="case-library" aria-labelledby="library-title">
+    <h2 id="library-title">Saved cases</h2>
+    <div id="saved-cases"></div>
+    <p id="library-error" role="alert"></p>
+    <button class="plain cancel">Close</button>
+  </dialog>
+  <dialog id="scan-dialog" aria-labelledby="scan-title">
+    <h2 id="scan-title">Scan a record</h2>
+    <p id="scan-instructions"></p>
+    <div id="upload-options">
+      <label class="upload">Upload photo or scan<input id="image" type="file" accept="image/png,image/jpeg,image/webp"></label>
+      <div id="samples"></div>
+    </div>
+    <div id="scan-view" hidden>
+      <div id="photo"><img id="photo-img" alt="Original record"></div>
+      <div id="reading"></div>
+    </div>
+    <p id="scan-status" role="status"></p>
+    <p id="scan-error" role="alert"></p>
+    <div class="actions">
+      <button class="plain cancel">Close</button>
+      <button class="outline" id="manual">Enter manually</button>
+      <button class="primary" id="approve" hidden>Verify and apply</button>
+    </div>
+  </dialog>
   <dialog id="record-dialog" aria-labelledby="record-title">
     <form id="record-form">
       <h2 id="record-title"></h2>
@@ -79,7 +115,7 @@
       <div id="options"></div>
       <p id="error" role="alert"></p>
       <p id="preview-result" aria-live="polite"></p>
-      <div class="actions"><button type="button" class="plain cancel">Cancel</button><button type="button" class="outline" id="preview">Preview</button><button class="primary">Apply evidence</button></div>
+      <div class="actions"><button type="button" class="plain cancel">Cancel</button><button type="button" class="outline" id="unreadable">Unreadable</button><button type="button" class="outline" id="preview">Preview</button><button class="primary">Apply evidence</button></div>
     </form>
   </dialog>
   <dialog id="sign-in" aria-labelledby="sign-in-title">
@@ -95,6 +131,7 @@
   <dialog id="case-dialog" aria-labelledby="case-title">
     <form id="case-form">
       <h2 id="case-title">New investigation</h2>
+      <label id="import-label">Import a case JSON file<input id="import-case" type="file" accept=".json,application/json"></label>
       <p>Starting a case replaces the current investigation. Use a complete dispatch list. Each run has one finished lot and can have multiple shipments.</p>
       <div class="fields">
         <label>Ingredient<input required name="ingredient" maxlength="60" placeholder="Spice mix"></label>
