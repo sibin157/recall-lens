@@ -1,56 +1,39 @@
-# RecallLens backend
+# RecallLens Backend & API Contract
 
-The local Flask API stores investigations in SQLite. Each update checks the caller's revision and the proposed evidence before saving. A conflicting or stale update returns HTTP 409, preserving the previous scope. Undo appends an event and restores the previous evidence.
+RecallLens runs on Flask + Pydantic + Google OR-Tools CP-SAT (`ortools`). Local investigations persist in SQLite (`instance/recall.sqlite3`) or optionally Supabase PostgreSQL with row-level access policies.
 
-## Try the adaptive plan
-
-The [sample case](../examples/ambiguous-dispatch.json) has four runs and four shipments. The ingredient balance allows either R1 or R3 to have used the lot. Each shipment could have come from either run in its shift. Production capacities force shipments within each shift to have different origins.
-
-With the server running, use PowerShell from the repository root.
-
-```powershell
-$base = "http://127.0.0.1:5000/api/cases"
-$case = Invoke-RestMethod -Method Post -Uri $base -ContentType application/json -InFile examples/ambiguous-dispatch.json
-$case.result.two_step_plan | ConvertTo-Json -Depth 6
-$url = "$base/$($case.id)"
-$first = Invoke-RestMethod -Method Post -Uri "$url/evidence" -ContentType application/json -Body '{"revision":0,"record":"mixer","values":["R1"]}'
-$second = Invoke-RestMethod -Method Post -Uri "$url/evidence" -ContentType application/json -Body '{"revision":1,"record":"dispatch:D1","values":["R1"]}'
-$second.result.distribution | ConvertTo-Json -Depth 6
-```
-
-Eight histories fit the initial records. The mixer log reduces the scope from 10,000 to at most 5,000 packets. If it identifies R1, retrieve D1's dispatch record. If it identifies R3, retrieve D3's record. Either branch leaves at most 2,500 packets. The commands above take the first branch and identify Kochi.
-
-## Endpoints
+## Core Endpoints
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| POST | `/api/cases` | Create a case from JSON and return the first analysis |
-| GET | `/api/cases` | List saved investigations |
-| GET | `/api/cases/{id}` | Retrieve the case, events, active evidence and analysis |
-| POST | `/api/cases/{id}/evidence` | Submit a record with the current revision |
-| POST | `/api/cases/{id}/preview` | Test the same payload without saving it or advancing the revision |
-| POST | `/api/cases/{id}/scan` | Read a document and preview its effect |
-| POST | `/api/cases/{id}/undo` | Undo the last active entry with `{"revision":2}` |
-| GET | `/api/cases/{id}/distribution.csv` | Export the current in-scope shipments |
+| `GET` | `/api/scenarios` | List the 4 pre-loaded factory scenarios |
+| `POST` | `/api/analyze` | Stateless OR-Tools CP-SAT analysis (`case`, `evidence?`, `rank_by?`, `staff_count?`) |
+| `POST` | `/api/reveal` | Apply a revealed record (persisted or stateless) and recompute scope + parallel plan |
+| `POST` | `/api/diagnose` | Compute Minimal Unsatisfiable Core (MUS) conflict diagnosis |
+| `POST` | `/api/benchmark` | Run 10–200 (default 50) randomized recall trials (`include_cip?`, `seed?`) |
+| `POST` | `/api/notice` | Generate FSSAI-aligned Targeted Recall Notice with offline SVG QR code |
+| `POST` | `/api/adversarial/start` | Plant hidden ground truth and mask records for live Judge Adversarial testing |
+| `POST` | `/api/paperwork/extract` | Extract fields via Gemini Vision (with automatic RapidOCR + regex/PDF fallback) |
+| `POST` | `/api/cases/{id}/scan` | Scan uploaded sheet with RapidOCR / ONNX and return a signed preview + receipt |
+| `GET` | `/check` & `/api/check` | Public shopkeeper batch-status lookup (`?code=...&lot=...`) without PII exposure |
+| `POST` | `/api/cases` | Create a persisted investigation (returns `share_code` + initial analysis) |
+| `GET` | `/api/cases` / `/api/cases/{id}` | List or retrieve persisted case (`?offset=`, `?rank_by=`, `?staff_count=`) |
+| `POST` | `/api/cases/{id}/preview` | Preview evidence impact without mutating state |
+| `POST` | `/api/cases/{id}/evidence` | Submit verified evidence (revision-checked; optional `receipt`; HTTP 409 includes `conflict_diagnosis`) |
+| `POST` | `/api/cases/{id}/undo` | Append undo event and restore previous evidence |
+| `GET` | `/api/cases/{id}/distribution.csv` | Export formula-escaped distribution CSV |
+| `GET` | `/api/cases/{id}/notice` | Generate Targeted Recall Notice + SVG QR for a persisted case |
 
-Each analysis includes the union of possible shipments, the packet total, and two example histories when available. Use `?offset=1` on the case endpoint to select another first history. For each possible shipment, the response also includes a history showing exposure and a history showing its absence. Confirmed exposure means the shipment contains the investigated lot in every modeled history.
+## Record Keys & Evidence Values
 
-## Scanning a record
+- `mixer`: list of run IDs that directly consumed the contaminated raw batch (`["R1"]`)
+- `shift`: list of shifts that directly consumed the contaminated raw batch (`["Morning"]`)
+- `dispatch:{shipment_id}`: single origin run ID for an ambiguous shipment (`["R1"]`)
+- `cip:{edge_id}`: `["cleaned"]` or `["not_cleaned"]`
+- `rework:{edge_id}`: `["reworked"]` or `["no_rework"]`
+- `values: null`: marks a document illegible/missing while preserving all feasible histories
 
-Send a multipart request with `image`, `record` and `revision`. The response includes the extracted values, normalized image boxes, recognition scores, preview and a signed receipt. The score measures text recognition, not the probability of exposure. Review the original sheet and confirm completeness. Submit the same record, revision and values with the receipt to the evidence endpoint. The receipt binds the fields to the case and expires after 15 minutes. A changed entry, expired receipt or stale revision fails before the database update. Manual entries can omit the receipt.
+## Model & Safety Invariants
 
-## Input and assumptions
-
-- Provide `ingredient`, `lot`, `runs`, `shipments`, and at least one of `affected_count` or `consumed_grams`. The latter is the amount used in the modeled runs after accounting for remaining stock and waste.
-- Each run has a unique `id`, a `shift`, and a finished `lot`. Optional `used` fixes whether the lot was used. The inclusive `min_grams` and `max_grams` apply when used. Optional `capacity` caps the number of packets shipped from the run. Unshipped stock is allowed.
-- Each shipment has a unique `id`, `destination`, and positive integer `packets`. Supply `candidates` to constrain its origin. Omit that field to consider every run. Each shipment comes from one run. Split mixed dispatches into separate lines. Optional `recipient`, `address` and `phone` appear in the CSV.
-- A `mixer` entry lists all affected run IDs. A `shift` entry lists all affected shifts. A `dispatch:{id}` entry gives one source run ID for a shipment with an uncertain origin. Use `values: null` for an unreadable document. This preserves every current history.
-- Add record IDs to `possibly_unreadable` when retrieval could fail. The ranking then includes a failure outcome with zero reduction for those records.
-
-The solver enumerates affected run sets and feasible shipment assignments. It checks integer stock intervals and returns one feasible allocation per route. Different allocations with identical routes count as one history. The analysis assumes complete coverage of relevant runs and shipments, and excludes unmodeled paths such as carryover and rework.
-
-For each answer, the solver counts each shipment in the union once. The largest remaining packet count is the worst case. The two-step plan minimizes that worst case across every first answer, choosing a second document separately for each branch. A null second document means no further guaranteed reduction.
-
-The backend uses OR-Tools CP-SAT to enumerate feasible assignments for up to 16 runs and 64 shipments. It returns HTTP 422 with `search_limit` if the search exceeds 50,000 histories or cannot certify completeness. No partial scope is published. When the two-step calculation exceeds its separate work limit, `planning_limited` is true and the complete single-document ranking remains available.
-
-Set `rank_by=worst_packets` to minimize the largest remaining scope, or `rank_by=priority` for guaranteed reduction per retrieval minute. The case definition accepts `retrieval_times` in minutes and optional `record_labels` keyed by document ID. The two-step plan minimizes remaining packets.
+- **Direct vs. Transitive Contamination**: Raw mass balance (`affected_count`, `consumed_grams`, `min_grams`, `max_grams`) constrains `direct_used[r]` only; CIP carryover (`not_cleaned`) and rework (`reworked`) propagate `contaminated[r]` transitively across a verified DAG (cycles rejected with HTTP 422).
+- **Zero-False-Negative Certification**: Every excluded shipment is independently provably `cp_model.INFEASIBLE` in `verify_shipment_reachability_cpsat`. Exceeding the 50,000-history limit raises HTTP 422 (`search_limit`) rather than publishing a partial scope.

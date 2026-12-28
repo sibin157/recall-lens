@@ -1,13 +1,33 @@
 from datetime import datetime, timezone
+import io
+from urllib.parse import quote
 from uuid import uuid4
+
+import segno
 
 from .models import Case
 
 
-def build_recall_notice(case: Case, result: dict, notice_ref: str | None = None) -> dict:
+def generate_qr_svg(url: str, scale: int = 3) -> str:
+    """Generate a compact offline inline SVG QR code without external API calls."""
+    qr = segno.make(url, error="m")
+    buf = io.BytesIO()
+    qr.save(buf, kind="svg", xmldecl=False, scale=scale, border=2, dark="#103B34", light="#FFFFFF")
+    return buf.getvalue().decode("utf-8")
+
+
+def build_recall_notice(
+    case: Case,
+    result: dict,
+    notice_ref: str | None = None,
+    *,
+    share_code: str | None = None,
+    host_url: str = "http://127.0.0.1:5000/",
+) -> dict:
     issued_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     ref = notice_ref or f"RL-{case.lot}-{uuid4().hex[:6].upper()}"
     lots_by_run = {run.id: run.lot for run in case.runs}
+    base_url = (host_url or "http://127.0.0.1:5000/").rstrip("/") + "/"
 
     in_scope_rows = []
     missing_contact_ids = []
@@ -31,10 +51,17 @@ def build_recall_notice(case: Case, result: dict, notice_ref: str | None = None)
         ]
         if missing_fields:
             missing_contact_ids.append(item["id"])
+
+        ship_check_url = (
+            f"{base_url}check?code={quote(share_code)}&lot={quote(item['id'])}"
+            if share_code
+            else f"{base_url}check?lot={quote(item['id'])}"
+        )
         in_scope_rows.append({
             "shipment_id": item["id"],
             "destination_city": item["destination"],
             "packets": item["packets"],
+            "shipment_value_inr": item.get("shipment_value_inr"),
             "exposure": exposure.upper(),
             "finished_lots": finished_lots,
             "possible_origin_runs": origins,
@@ -43,6 +70,8 @@ def build_recall_notice(case: Case, result: dict, notice_ref: str | None = None)
             "phone": item.get("phone") or "UNRECORDED",
             "account_type": item.get("account_type") or "Distributor / Retailer",
             "missing_contact_fields": missing_fields,
+            "check_url": ship_check_url,
+            "qr_svg": generate_qr_svg(ship_check_url, scale=2),
         })
 
     cleared_rows = [
@@ -50,6 +79,7 @@ def build_recall_notice(case: Case, result: dict, notice_ref: str | None = None)
             "shipment_id": s["id"],
             "destination_city": s["destination"],
             "packets": s["packets"],
+            "shipment_value_inr": s.get("shipment_value_inr"),
             "status": "CLEARED (0 valid histories)",
         }
         for s in result.get("cleared_shipments", [])
@@ -58,6 +88,9 @@ def build_recall_notice(case: Case, result: dict, notice_ref: str | None = None)
     total_packets = result.get("total_packets", sum(s.packets for s in case.shipments))
     packets_in_scope = result.get("packets_in_scope", sum(r["packets"] for r in in_scope_rows))
     packets_spared = result.get("packets_spared", total_packets - packets_in_scope)
+    fin = result.get("financial_impact") or {}
+    check_url = f"{base_url}check?code={quote(share_code)}" if share_code else f"{base_url}check"
+    qr_svg = generate_qr_svg(check_url, scale=3)
 
     lines = [
         "======================================================================",
@@ -73,15 +106,24 @@ def build_recall_notice(case: Case, result: dict, notice_ref: str | None = None)
         f"  - Confirmed Affected  : {confirmed_packets:,} packets",
         f"  - Potentially Affected: {possible_packets:,} packets (Zero-False-Negative safeguard)",
         f"SAFE STOCK SPARED       : {packets_spared:,} packets cleared (0 feasible contamination paths)",
+    ]
+    if fin:
+        lines.append(
+            f"FINANCIAL IMPACT (INR)  : INR {fin.get('at_risk_inr', 0):,.2f} at risk | "
+            f"INR {fin.get('spared_value_inr', 0):,.2f} spared ({fin.get('spared_pct', 0)}%)"
+        )
+    lines.extend([
+        f"LIVE SHOPKEEPER CHECK   : {check_url}",
         "",
         "IMMEDIATE ACTION REQUIRED FOR DISTRIBUTORS & SHOPKEEPERS:",
         "1. STOP distribution and retail sale of the listed Shipment IDs / Finished Lots immediately.",
         "2. QUARANTINE all unsold packets separately with clear 'DO NOT SELL - UNDER RECALL' signage.",
-        "3. REPORT quarantined stock quantities within 24 hours for FSSAI FoSCoS Schedule I filing.",
+        "3. SCAN the RecallLens QR code or visit the /check link for live clearance updates.",
+        "4. REPORT quarantined stock quantities within 24 hours for FSSAI FoSCoS Schedule I filing.",
         "",
         "AFFECTED SHIPMENTS IN SCOPE:",
         "----------------------------------------------------------------------",
-    ]
+    ])
     for row in in_scope_rows:
         lots_str = ", ".join(row["finished_lots"]) or "Pending"
         runs_str = ", ".join(row["possible_origin_runs"])
@@ -90,6 +132,7 @@ def build_recall_notice(case: Case, result: dict, notice_ref: str | None = None)
             f"  Finished Lot(s): {lots_str} | Candidate Run(s): {runs_str}",
             f"  Recipient: {row['recipient']} | Phone: {row['phone']}",
             f"  Address  : {row['address']}",
+            f"  Verify   : {row['check_url']}",
         ])
         if row["missing_contact_fields"]:
             lines.append(f"  [!] Missing FSSAI Schedule I fields: {', '.join(row['missing_contact_fields'])}")
@@ -110,6 +153,9 @@ def build_recall_notice(case: Case, result: dict, notice_ref: str | None = None)
 
     return {
         "notice_ref": ref,
+        "share_code": share_code,
+        "check_url": check_url,
+        "qr_svg": qr_svg,
         "issued_at": issued_at,
         "ingredient": case.ingredient,
         "lot": case.lot,
@@ -118,6 +164,7 @@ def build_recall_notice(case: Case, result: dict, notice_ref: str | None = None)
         "packets_spared": packets_spared,
         "confirmed_packets": confirmed_packets,
         "possible_packets": possible_packets,
+        "financial_impact": fin,
         "affected_cities": cities,
         "shipments_in_scope": in_scope_rows,
         "cleared_shipments": cleared_rows,

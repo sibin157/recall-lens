@@ -1,83 +1,69 @@
 # RecallLens
 
-**Openverse hackathon · Local investigation app**
+**OpenVerse '26 Hackathon · Constraint-Solving Food Recall Decision Support**
 
-Which missing factory record should a food safety officer retrieve first?
+Which missing factory record should a food safety officer retrieve first—and how can QA teams avoid over-recalling safe stock without ever risking a false negative?
 
-RecallLens is a web app for investigators tracing a suspect ingredient lot through production runs and dispatches. It keeps every shipment that could contain the ingredient in view, shows how different histories fit the same evidence, and ranks missing records by how much they can narrow the investigation in the worst case.
+RecallLens models incomplete factory floor records (shift registers, batch mixer sheets, dispatch gate passes, CIP cleaning logs, and rework sheets) in **Google OR-Tools CP-SAT**, prioritizes missing documents by **guaranteed packets narrowed per minute of retrieval effort**, supports **local RapidOCR / ONNX** receipt-signed scanning plus **Gemini Vision** messy paperwork capture, diagnoses contradictory paperwork via **Minimal Unsatisfiable Core (MUS)** proofs, schedules **1–3 parallel QA investigators**, and publishes a live **QR-linked shopkeeper verification portal** (`/check`).
 
-## Run locally
+## Quick Start (Local)
 
-With Python 3.10 or newer, run the following commands in the project folder.
+With Python 3.10+ (3.12 recommended):
 
-```sh
-python -m pip install -r requirements.txt
-python server.py
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe server.py
 ```
 
-Open [RecallLens](http://127.0.0.1:5000/). By default the server saves cases and evidence in `instance/recall.sqlite3`. Refreshing the tab restores the current investigation. For account-specific storage and sign-in, see [Supabase setup](docs/supabase.md).
+Open **http://127.0.0.1:5000/**.
 
-Opening `index.html` directly also runs the original offline demo with in-memory cases.
+- SQLite storage lives in `instance/recall.sqlite3`. For account-scoped persistence and auth, configure Supabase using [docs/supabase.md](docs/supabase.md).
+- Shopkeeper public lookup UI runs at **http://127.0.0.1:5000/check**.
 
-Choose **New case** to enter a known number of affected runs and up to 16 production runs. Use one line per dispatch in the format `R1, Morning, F101, Kochi, 2500`. Repeat the run ID for split shipments. Use consistent IDs and shift names, with one finished lot per run.
+## Production Deployment
 
-For uncertain origins and ingredient quantities, use **New case → Import a case JSON file** with the [example case](examples/ambiguous-dispatch.json). The [backend guide](docs/backend.md) explains the fields.
+A `Procfile` is included for Render / Railway / Heroku-style platforms:
 
-Run the checks with `python -m unittest discover -s tests -v`. Install `pgserver==0.1.4` for the additional isolated PostgreSQL tests.
+```sh
+gunicorn server:app --bind 0.0.0.0:$PORT --workers 2 --threads 4
+```
 
-## Live demo
+### Environment Variables (`.env`)
+
+| Variable | Required | Default | Purpose |
+| --- | --- | --- | --- |
+| `HOST` | No | `127.0.0.1` | Bind host for `python server.py` |
+| `PORT` | No | `5000` | Bind port for `python server.py` |
+| `RECALL_SIGNING_KEY` | No | *(ephemeral)* | Signing key for RapidOCR scan receipt verification |
+| `GEMINI_API_KEY` | No | *(empty)* | Enables Gemini Vision extraction on handwritten/photo paperwork; falls back to RapidOCR + regex/PDF parsing when unset |
+| `GEMINI_MODEL` | No | `gemini-2.5-flash` | Gemini model used for Vision paperwork capture |
+| `SUPABASE_URL` / `SUPABASE_PUBLISHABLE_KEY` / `SUPABASE_DB_URL` | No | *(empty)* | Optional Supabase Auth + PostgreSQL persistence |
+
+## Interactive map
 
 **Geography** shows possible links from production runs to city destinations. The run markers are schematic. Dotted paths indicate possible exposure and solid paths indicate confirmed exposure. Select a city to inspect the evidence. **Production** shows the lot, runs and dispatches, including cases with unknown or repeated destinations. The map uses [Natural Earth land](https://www.naturalearthdata.com/downloads/50m-physical-vectors/50m-land/) and [populated places](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-populated-places/). The locally bundled Manrope and IBM Plex Mono fonts include their OFL licenses in `assets/`.
 
 The [default case](examples/ambiguous-dispatch.json) starts with 10,000 packets and eight feasible histories. It tracks one kilogram of spice lot S17. The two morning shipments could have come from either morning run. The afternoon shipments have the same ambiguity.
 
-1. Choose **AI scan · S17**, then **Scan Mixer log → Try wrong lot**. The model reads S99 and the server rejects the mismatch.
-2. Choose **Scan demo sheet**. RapidOCR reads S17 and R1. Check the highlighted fields and select **Verify and apply**. Kochi and Chennai remain in scope.
-3. Scan dispatch D1. The sheet identifies R2 as the source for Kochi. R2 only produced 2,500 packets, so it has no capacity left for Chennai. The solver identifies R1 as the source of Chennai's shipment.
-4. Verify the second sheet. Two histories still fit because the unrelated afternoon origins can swap. Both histories agree that the 2,500 packets sent to Chennai contain S17.
-5. Review the extracted fields in **Evidence log** and download the distribution list. Use **Reset demo** for a new investigation.
+## Key Capabilities & Pre-Loaded Scenarios
 
-Select a possible destination to see histories with and without exposure. The suggested second record changes if the mixer log reveals R3. Try that branch manually and scan the D3 demo sheet.
+1. **OR-Tools CP-SAT + Zero-False-Negative Certification**: Separates `direct_used[r]` (where mass balance applies) from transitive `contaminated[r]` (direct OR CIP residue carryover OR rework loops), and independently certifies exclusions via `verify_shipment_reachability_cpsat`.
+2. **Time-Weighted Minimax & Parallel QA Scheduling**: Ranks records by `(CurrentScope - W(R)) / RetrievalTime(R)` (`pkts/min`), and schedules **1–3 QA staff** in parallel using exact outcome signature grouping (`pkts / wall_clock_min`).
+3. **RapidOCR + Vision-AI Paperwork Capture**: Scans local photos (`POST /api/cases/{id}/scan`) with RapidOCR + SHA-256 signed receipts, and extracts messy PDF/photo sheets (`POST /api/paperwork/extract`) with confidence scores behind a 1-click human verification gate.
+4. **MUS Conflict Diagnosis (`POST /api/diagnose`)**: Uses OR-Tools CP-SAT assumptions + deletion-based shrinking to pinpoint the minimal set of contradicting records or physical rules.
+5. **Targeted Recall Notice, ₹ Financial Impact & Live `/check` Portal**: Generates FSSAI Reg. 6 / Schedule I alerts with offline inline SVG QR codes (`segno`), live `QUARANTINE_NOW` / `HOLD_VERIFY` / `CLEARED_SAFE` shopkeeper verdicts, and `₹` stock spared counters.
+6. **Pre-Loaded Factory Scenarios**:
+   - **AI Scan · S17** (`examples/ambiguous-dispatch.json` + local RapidOCR sample JPGs)
+   - **1 · Spice Mix · Lot S17** (PRD baseline: Mixer vs. Shift)
+   - **2 · Mustard Oil · Lot M42** (5-min ERP Shift Export vs. 45-min Cold-Storage Binder)
+   - **3 · Milk Powder · Lot P09** (Mass-balance + capacity-coupled ambiguous dispatches)
+   - **4 · Peanut Masala Bar · Lot B88** (Flagship CIP carryover, rework loop, parallel QA scheduling, ₹16.8L stock valuation)
 
-## Other investigation modes
+## Tests
 
-- **Time-weighted** ranks documents by guaranteed reduction per minute of estimated retrieval time. **Raw scope** ranks by the smallest worst-case packet count. The mustard oil scenario shows why these can differ.
-- **Challenge** hides records in a synthetic case and compares the evolving distribution list with a planted history.
-- **Benchmark** runs seeded simulations against chronological and random document selection. Its results describe those synthetic trials.
-- **Paperwork** extracts candidate fields from photos, text and text-based PDFs for review. **Recall notice** prepares a draft for an investigator to check.
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
 
-## Document recognition
-
-The server runs [RapidOCR](https://github.com/RapidAI/RapidOCR) locally through ONNX Runtime. The demo sheets are synthetic JPEGs. For uploaded JPEG, PNG or WebP images, use a clear printed heading and one line per field. The upload limit is 6 MB including form data and the image limit is 16 megapixels.
-
-| Heading | Identifier | Value |
-| --- | --- | --- |
-| MIXER LOG | LOT: S17 | RUN: R1 |
-| SHIFT LOG | LOT: S17 | SHIFT: Morning |
-| DISPATCH LOG | DISPATCH: D1 | RUN: R2 |
-
-List multiple values on the same line, separated by commas. The scanner requires matching IDs and legible fields. A person must verify the entire record before applying it. For incomplete or unreadable documents, select **Enter manually → Unreadable** to preserve the scope. The app saves the matched text and file digest with accepted evidence. The image itself stays out of the database.
-
-## Original fixed-origin example
-
-A factory shipped four runs of 2,500 packets each. Stock reconciliation establishes that exactly one run used spice lot S17. The dispatch register is intact, but the shift and mixer logs are missing.
-
-| Run | Shift | Destination | Packets |
-| --- | --- | --- | ---: |
-| R1 | Morning | Kochi | 2,500 |
-| R2 | Morning | Chennai | 2,500 |
-| R3 | Afternoon | Bengaluru | 2,500 |
-| R4 | Afternoon | Hyderabad | 2,500 |
-
-All 10,000 packets are initially in scope. One valid history puts S17 in R1 and another puts it in R2. Both fit the same paperwork. The investigator needs to consider R3 and R4 too.
-
-| Record to retrieve | What it reveals | Largest remaining scope | Guaranteed reduction |
-| --- | --- | ---: | ---: |
-| Shift log | Morning or afternoon | 5,000 | 5,000 |
-| Mixer log | Exact run ID | 2,500 | 7,500 |
-
-**Retrieve the mixer log first.** If it identifies R2, the remaining scope is the 2,500 packets sent to Chennai. If it is unavailable, a morning shift entry still narrows the list to Kochi and Chennai.
-
-The guarantee depends on the accuracy of the records, the completeness of the modeled routes and the information each document can actually reveal. A missing route or an unresolved contradiction should trigger review before any shipment is excluded.
-
-[Research, assumptions and validation plan](docs/research.md)
+See [docs/backend.md](docs/backend.md) for full API endpoints and payload contracts, and [docs/research.md](docs/research.md) for FSSAI regulatory alignment.

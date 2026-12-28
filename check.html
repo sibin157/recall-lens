@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RecallLens · Shopkeeper Batch Verification</title>
+  <link rel="stylesheet" href="style.css?v=5">
+</head>
+<body class="check-page">
+  <header>
+    <div class="wrap bar">
+      <div class="brand">
+        <span class="lens" aria-hidden="true"></span>
+        <span>Recall<span class="accent">Lens</span></span>
+      </div>
+      <div class="bar-actions">
+        <a href="/" class="outline link-btn">← Investigator Console</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap check-main">
+    <section class="check-card">
+      <div class="panel-head">
+        <div>
+          <h1>Check a retail batch</h1>
+          <span class="subnote">Use the recall code from your distributor’s notice.</span>
+        </div>
+      </div>
+      <form id="check-form" class="check-form">
+        <label>Recall Code
+          <input id="check-code" name="code" required placeholder="e.g., RL-A1B2C3D4 or SC-PEANUT-BAR-B88">
+        </label>
+        <label>Shipment ID or Finished Lot <small>(optional)</small>
+          <input id="check-lot" name="lot" placeholder="e.g., D1 or PB-801">
+        </label>
+        <button class="primary" type="submit">Check Batch Status</button>
+      </form>
+
+      <p id="check-error" role="alert" hidden></p>
+
+      <div id="verdict-banner" class="verdict-banner" hidden></div>
+
+      <div id="case-meta" class="check-meta" hidden></div>
+
+      <div id="all-batches" class="check-list" hidden>
+        <h2>All Shipments Under This Recall Notice</h2>
+        <div id="batch-cards" class="batch-grid"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const params = new URLSearchParams(location.search)
+    const codeInp = document.getElementById("check-code")
+    const lotInp = document.getElementById("check-lot")
+    if (params.get("code")) codeInp.value = params.get("code")
+    else if (params.get("scenario")) codeInp.value = params.get("scenario")
+    if (params.get("lot")) lotInp.value = params.get("lot")
+    else if (params.get("shipment_id")) lotInp.value = params.get("shipment_id")
+
+    function el(tag, text, cls) {
+      const n = document.createElement(tag)
+      if (text !== undefined) n.textContent = text
+      if (cls) n.className = cls
+      return n
+    }
+
+    function renderVerdict(v) {
+      const banner = document.getElementById("verdict-banner")
+      banner.hidden = false
+      const clsMap = {
+        QUARANTINE_NOW: "verdict-banner verdict-red",
+        HOLD_VERIFY: "verdict-banner verdict-amber",
+        CLEARED_SAFE: "verdict-banner verdict-green"
+      }
+      banner.className = clsMap[v.status] || "verdict-banner verdict-amber"
+      banner.replaceChildren(
+        el("div", v.status_label, "verdict-badge"),
+        el("h2", `Shipment ${v.shipment_id} · ${v.destination_city} (${Number(v.packets).toLocaleString("en-IN")} packets)`),
+        el("p", `Finished Lot(s): ${v.finished_lots.join(", ") || "Pending"}`),
+        el("p", v.action_instruction, "verdict-action"),
+        v.zero_fn_verified ? el("div", "Zero-False-Negative Verified (OR-Tools CP-SAT INFEASIBLE)", "zfn-pill") : el("span", "")
+      )
+    }
+
+    async function lookup() {
+      const err = document.getElementById("check-error")
+      err.hidden = true
+      err.textContent = ""
+      const code = codeInp.value.trim()
+      const lot = lotInp.value.trim()
+      if (!code) return
+      try {
+        const qs = new URLSearchParams({ code })
+        if (lot) qs.set("lot", lot)
+        const resp = await fetch("/api/check?" + qs.toString())
+        const data = await resp.json()
+        if (!resp.ok) throw new Error(data.error || "Lookup failed")
+
+        const meta = document.getElementById("case-meta")
+        meta.hidden = false
+        meta.replaceChildren(
+          el("span", `Recall Code: ${data.share_code}`, "notice-pill"),
+          el("span", `Ingredient: ${data.ingredient} (Lot ${data.source_lot})`, "notice-pill"),
+          el("span", `Plant: ${data.factory}`, "notice-pill"),
+          el("span", `Updated: ${data.updated_at}`, "notice-pill")
+        )
+
+        if (data.verdict) {
+          renderVerdict(data.verdict)
+        } else {
+          document.getElementById("verdict-banner").hidden = true
+        }
+
+        const listWrap = document.getElementById("all-batches")
+        const grid = document.getElementById("batch-cards")
+        listWrap.hidden = false
+        grid.replaceChildren(...(data.all_shipments || []).map(item => {
+          const card = el("button", undefined, "batch-item batch-" + item.status.toLowerCase())
+          card.type = "button"
+          card.append(
+            el("strong", `${item.shipment_id} · ${item.destination_city}`),
+            el("span", item.status_label, "batch-status"),
+            el("small", `Lots: ${item.finished_lots.join(", ")} · ${Number(item.packets).toLocaleString("en-IN")} pkts`)
+          )
+          card.onclick = () => {
+            lotInp.value = item.shipment_id
+            renderVerdict(item)
+          }
+          return card
+        }))
+      } catch (e) {
+        err.hidden = false
+        err.textContent = e.message
+      }
+    }
+
+    document.getElementById("check-form").onsubmit = e => {
+      e.preventDefault()
+      lookup()
+    }
+    if (codeInp.value.trim()) lookup()
+  </script>
+</body>
+</html>

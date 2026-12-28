@@ -11,7 +11,7 @@ CITIES = [
 ]
 
 
-def _build_random_case(rng: random.Random, trial_idx: int) -> Case:
+def _build_random_case(rng: random.Random, trial_idx: int, *, include_cip: bool = False) -> Case:
     n_runs = rng.randint(4, 6)
     shifts_pool = ["Morning", "Afternoon"] if n_runs <= 4 else ["Morning", "Afternoon", "Night"]
     runs = []
@@ -21,6 +21,7 @@ def _build_random_case(rng: random.Random, trial_idx: int) -> Case:
             "id": f"R{i + 1}",
             "shift": shift,
             "lot": f"F{100 + trial_idx * 10 + i + 1}",
+            "sequence_order": i + 1,
             "mixer_id": f"MX-{(i % 2) + 1}",
             "capacity": 2500,
         })
@@ -52,6 +53,30 @@ def _build_random_case(rng: random.Random, trial_idx: int) -> Case:
         if len(s["candidates"]) > 1:
             retrieval_times["dispatch:" + s["id"]] = float(rng.choice([3, 4, 5, 6]))
 
+    cip_edges = []
+    rework_edges = []
+    if include_cip and n_runs >= 4:
+        # Sequential runs sharing MX-1 and MX-2
+        mx_runs = {"MX-1": [r["id"] for r in runs if r["mixer_id"] == "MX-1"],
+                   "MX-2": [r["id"] for r in runs if r["mixer_id"] == "MX-2"]}
+        for mx, rids in mx_runs.items():
+            if len(rids) >= 2:
+                eid = f"cip_{mx.lower().replace('-', '')}_{rids[0]}_{rids[1]}"
+                cip_edges.append({
+                    "edge_id": eid,
+                    "mixer_id": mx,
+                    "from_run_id": rids[0],
+                    "to_run_id": rids[1],
+                    "retrieval_time_min": float(rng.choice([4, 5, 6])),
+                })
+        if n_runs >= 4:
+            rework_edges.append({
+                "edge_id": f"rw_{runs[0]['id']}_{runs[3]['id']}",
+                "from_run_id": runs[0]["id"],
+                "to_run_id": runs[3]["id"],
+                "retrieval_time_min": 6.0,
+            })
+
     return Case(
         ingredient="Spice mix",
         lot=f"T{trial_idx + 1:02d}",
@@ -59,6 +84,8 @@ def _build_random_case(rng: random.Random, trial_idx: int) -> Case:
         shipments=shipments,
         affected_count=affected_count,
         retrieval_times=retrieval_times,
+        cip_edges=cip_edges,
+        rework_edges=rework_edges,
     )
 
 
@@ -72,16 +99,21 @@ def _truth_answer_map(case: Case, truth_witness: dict) -> dict[str, list[str]]:
     for s in case.shipments:
         if s.candidates and len(s.candidates) > 1:
             answers["dispatch:" + s.id] = [truth_witness["origins"][s.id]]
+    for eid, state in (truth_witness.get("cip_states") or {}).items():
+        answers["cip:" + eid] = [state]
+    for eid, state in (truth_witness.get("rework_states") or {}).items():
+        answers["rework:" + eid] = [state]
     return answers
 
 
 def _chronological_order(case: Case) -> list[str]:
-    # Typical factory audit checks shift log, then dispatch registers chronologically, then deep mixer binder.
     dispatches = ["dispatch:" + s.id for s in case.shipments if s.candidates and len(s.candidates) > 1]
-    return dispatches + ["shift", "mixer"]
+    cips = ["cip:" + e.edge_id for e in case.cip_edges]
+    reworks = ["rework:" + e.edge_id for e in case.rework_edges]
+    return dispatches + ["shift", "mixer"] + cips + reworks
 
 
-def run_benchmark(trials: int = 50, seed: int = 42) -> dict:
+def run_benchmark(trials: int = 50, seed: int = 42, include_cip: bool = False) -> dict:
     rng = random.Random(seed)
     trials = max(10, min(trials, 200))
 
@@ -96,19 +128,18 @@ def run_benchmark(trials: int = 50, seed: int = 42) -> dict:
     trial_rows = []
 
     for idx in range(trials):
-        case = _build_random_case(rng, idx)
+        case = _build_random_case(rng, idx, include_cip=include_cip)
         t0 = time.perf_counter()
         init_res = analyze(case, [])
         solve_latencies_ms.append((time.perf_counter() - t0) * 1000)
 
-        from .solver import enumerate_histories
+        from .solver import enumerate_histories, retrieval_time_for
         histories, _ = enumerate_histories(case, [])
         truth = rng.choice(histories)
         truth_witness = truth.witness()
         truth_exposed = set(truth_witness["exposed_shipments"])
         truth_answers = _truth_answer_map(case, truth_witness)
 
-        # Target optimal achievable scope (only confirmed packets remain).
         target_packets = sum(s.packets for s in case.shipments if s.id in truth_exposed)
 
         # 1. RecallLens adaptive minimax strategy
@@ -118,15 +149,12 @@ def run_benchmark(trials: int = 50, seed: int = 42) -> dict:
         rl_minutes = 0.0
         while rl_res["packets_in_scope"] > target_packets and rl_res["ranking"]:
             top = rl_res["ranking"][0]
-            if top["guaranteed_reduction"] == 0 and not rl_res.get("two_step_plan"):
-                # Even if single-step tie, follow two-step plan if available else top record
-                rec = top["record"]
-            elif top["guaranteed_reduction"] == 0 and rl_res.get("two_step_plan"):
+            if top["guaranteed_reduction"] == 0 and rl_res.get("two_step_plan"):
                 rec = rl_res["two_step_plan"]["first_record"]
             else:
                 rec = top["record"]
             rl_steps += 1
-            rl_minutes += float(case.retrieval_times.get(rec, 10.0))
+            rl_minutes += retrieval_time_for(case, rec)
             rl_evidence.append(Evidence(revision=len(rl_evidence), record=rec, values=truth_answers[rec]))
             t_step = time.perf_counter()
             rl_res = analyze(case, rl_evidence)
@@ -136,7 +164,7 @@ def run_benchmark(trials: int = 50, seed: int = 42) -> dict:
             if not truth_exposed <= current_ids:
                 false_negatives += 1
 
-        # 2. Chronological baseline (fixed order: dispatches -> shift -> mixer)
+        # 2. Chronological baseline
         chrono_evidence: list[Evidence] = []
         chrono_res = init_res
         chrono_steps = 0
@@ -145,7 +173,7 @@ def run_benchmark(trials: int = 50, seed: int = 42) -> dict:
             if chrono_res["packets_in_scope"] <= target_packets:
                 break
             chrono_steps += 1
-            chrono_minutes += float(case.retrieval_times.get(rec, 10.0))
+            chrono_minutes += retrieval_time_for(case, rec)
             chrono_evidence.append(Evidence(revision=len(chrono_evidence), record=rec, values=truth_answers[rec]))
             chrono_res = analyze(case, chrono_evidence)
 
@@ -160,7 +188,7 @@ def run_benchmark(trials: int = 50, seed: int = 42) -> dict:
             if rand_res["packets_in_scope"] <= target_packets:
                 break
             rand_steps += 1
-            rand_minutes += float(case.retrieval_times.get(rec, 10.0))
+            rand_minutes += retrieval_time_for(case, rec)
             rand_evidence.append(Evidence(revision=len(rand_evidence), record=rec, values=truth_answers[rec]))
             rand_res = analyze(case, rand_evidence)
 
@@ -176,6 +204,7 @@ def run_benchmark(trials: int = 50, seed: int = 42) -> dict:
                 "trial": idx + 1,
                 "runs": len(case.runs),
                 "affected_count": case.affected_count,
+                "cip_edges": len(case.cip_edges),
                 "initial_packets": init_res["packets_in_scope"],
                 "final_packets": rl_res["packets_in_scope"],
                 "recalllens_records": rl_steps,
@@ -201,6 +230,7 @@ def run_benchmark(trials: int = 50, seed: int = 42) -> dict:
     return {
         "trials": trials,
         "seed": seed,
+        "include_cip": include_cip,
         "false_negatives": false_negatives,
         "false_negative_rate": round(false_negatives / trials, 4),
         "avg_records_recalllens": avg_rl_rec,
@@ -232,6 +262,7 @@ def generate_adversarial_trial(case: Case, seed: int | None = None) -> dict:
         "masked_answers": answers,
         "ground_truth": {
             "affected_runs": sorted(witness["affected_runs"].keys()),
+            "contaminated_runs": witness.get("contaminated_runs", sorted(witness["affected_runs"].keys())),
             "origins": witness["origins"],
             "exposed_shipments": witness["exposed_shipments"],
             "target_packets": sum(

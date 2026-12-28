@@ -1,7 +1,7 @@
 SCENARIOS = [
     {
         "id": "spice-mix-s17",
-        "name": "Spice Mix · Lot S17 (Mixer vs. Shift)",
+        "name": "1 · Spice Mix · Lot S17",
         "subtitle": "4 runs · 10,000 packets · PRD Baseline Example",
         "description": (
             "Exactly one of four runs used contaminated spice lot S17. "
@@ -15,16 +15,17 @@ SCENARIOS = [
             "ingredient": "Spice mix",
             "lot": "S17",
             "affected_count": 1,
+            "packet_value_inr": 60.0,
             "retrieval_times": {"mixer": 15, "shift": 15},
             "record_labels": {
                 "mixer": "Mixer Line Log (MX-1 / MX-2)",
                 "shift": "Shift Supervisor Register",
             },
             "runs": [
-                {"id": "R1", "shift": "Morning", "lot": "F101", "mixer_id": "MX-1", "packets_produced": 2500},
-                {"id": "R2", "shift": "Morning", "lot": "F102", "mixer_id": "MX-2", "packets_produced": 2500},
-                {"id": "R3", "shift": "Afternoon", "lot": "F103", "mixer_id": "MX-1", "packets_produced": 2500},
-                {"id": "R4", "shift": "Afternoon", "lot": "F104", "mixer_id": "MX-2", "packets_produced": 2500},
+                {"id": "R1", "shift": "Morning", "lot": "F101", "sequence_order": 1, "mixer_id": "MX-1", "packets_produced": 2500},
+                {"id": "R2", "shift": "Morning", "lot": "F102", "sequence_order": 2, "mixer_id": "MX-2", "packets_produced": 2500},
+                {"id": "R3", "shift": "Afternoon", "lot": "F103", "sequence_order": 3, "mixer_id": "MX-1", "packets_produced": 2500},
+                {"id": "R4", "shift": "Afternoon", "lot": "F104", "sequence_order": 4, "mixer_id": "MX-2", "packets_produced": 2500},
             ],
             "shipments": [
                 {
@@ -72,7 +73,7 @@ SCENARIOS = [
     },
     {
         "id": "mustard-oil-m42",
-        "name": "Mustard Oil · Lot M42 (Time-Weighted Showcase)",
+        "name": "2 · Mustard Oil · Lot M42",
         "subtitle": "6 runs · 18,000 packets · 5 min ERP vs. 45 min Cold-Storage Binder",
         "description": (
             "Retained-sample testing flagged oil lot M42 across 6 production runs. "
@@ -86,18 +87,19 @@ SCENARIOS = [
             "ingredient": "Cold-pressed mustard oil",
             "lot": "M42",
             "affected_count": 1,
+            "packet_value_inr": 150.0,
             "retrieval_times": {"mixer": 45, "shift": 5},
             "record_labels": {
                 "mixer": "Cold-Storage Paper Mixer Binder",
                 "shift": "Digital ERP Shift Export",
             },
             "runs": [
-                {"id": "R1", "shift": "Morning", "lot": "MO-201", "mixer_id": "PRESS-A", "packets_produced": 3000},
-                {"id": "R2", "shift": "Morning", "lot": "MO-202", "mixer_id": "PRESS-B", "packets_produced": 3000},
-                {"id": "R3", "shift": "Afternoon", "lot": "MO-203", "mixer_id": "PRESS-A", "packets_produced": 3000},
-                {"id": "R4", "shift": "Afternoon", "lot": "MO-204", "mixer_id": "PRESS-B", "packets_produced": 3000},
-                {"id": "R5", "shift": "Night", "lot": "MO-205", "mixer_id": "PRESS-A", "packets_produced": 3000},
-                {"id": "R6", "shift": "Night", "lot": "MO-206", "mixer_id": "PRESS-B", "packets_produced": 3000},
+                {"id": "R1", "shift": "Morning", "lot": "MO-201", "sequence_order": 1, "mixer_id": "PRESS-A", "packets_produced": 3000},
+                {"id": "R2", "shift": "Morning", "lot": "MO-202", "sequence_order": 2, "mixer_id": "PRESS-B", "packets_produced": 3000},
+                {"id": "R3", "shift": "Afternoon", "lot": "MO-203", "sequence_order": 3, "mixer_id": "PRESS-A", "packets_produced": 3000},
+                {"id": "R4", "shift": "Afternoon", "lot": "MO-204", "sequence_order": 4, "mixer_id": "PRESS-B", "packets_produced": 3000},
+                {"id": "R5", "shift": "Night", "lot": "MO-205", "sequence_order": 5, "mixer_id": "PRESS-A", "packets_produced": 3000},
+                {"id": "R6", "shift": "Night", "lot": "MO-206", "sequence_order": 6, "mixer_id": "PRESS-B", "packets_produced": 3000},
             ],
             "shipments": [
                 {
@@ -164,8 +166,8 @@ SCENARIOS = [
     },
     {
         "id": "milk-powder-p09",
-        "name": "Milk Powder · Lot P09 (Mass-Balance & Ambiguous Dispatch)",
-        "subtitle": "6 runs · 15,000 packets · Multi-step adaptive plan & competing dispatches",
+        "name": "3 · Milk Powder · Lot P09",
+        "subtitle": "6 runs · 15,000 packets · Mass-balance & ambiguous dispatch",
         "description": (
             "1,000 g of contaminated milk powder lot P09 was consumed across runs R1 or R3 or R5, "
             "while truck dispatch logs only recorded the shift dock rather than exact run IDs. "
@@ -178,6 +180,7 @@ SCENARIOS = [
             "ingredient": "Skimmed milk powder",
             "lot": "P09",
             "consumed_grams": 1000,
+            "packet_value_inr": 110.0,
             "retrieval_times": {
                 "mixer": 25,
                 "shift": 10,
@@ -199,12 +202,12 @@ SCENARIOS = [
                 "dispatch:D6": "ERP Gate Pass · D6 (Nashik)",
             },
             "runs": [
-                {"id": "R1", "shift": "Morning", "lot": "MP-501", "mixer_id": "BLEND-1", "capacity": 2500, "min_grams": 1000, "max_grams": 1000},
-                {"id": "R2", "shift": "Morning", "lot": "MP-502", "mixer_id": "BLEND-2", "capacity": 2500, "used": False},
-                {"id": "R3", "shift": "Afternoon", "lot": "MP-503", "mixer_id": "BLEND-1", "capacity": 2500, "min_grams": 1000, "max_grams": 1000},
-                {"id": "R4", "shift": "Afternoon", "lot": "MP-504", "mixer_id": "BLEND-2", "capacity": 2500, "used": False},
-                {"id": "R5", "shift": "Night", "lot": "MP-505", "mixer_id": "BLEND-1", "capacity": 2500, "min_grams": 1000, "max_grams": 1000},
-                {"id": "R6", "shift": "Night", "lot": "MP-506", "mixer_id": "BLEND-2", "capacity": 2500, "used": False},
+                {"id": "R1", "shift": "Morning", "lot": "MP-501", "sequence_order": 1, "mixer_id": "BLEND-1", "capacity": 2500, "min_grams": 1000, "max_grams": 1000},
+                {"id": "R2", "shift": "Morning", "lot": "MP-502", "sequence_order": 2, "mixer_id": "BLEND-2", "capacity": 2500, "used": False},
+                {"id": "R3", "shift": "Afternoon", "lot": "MP-503", "sequence_order": 3, "mixer_id": "BLEND-1", "capacity": 2500, "min_grams": 1000, "max_grams": 1000},
+                {"id": "R4", "shift": "Afternoon", "lot": "MP-504", "sequence_order": 4, "mixer_id": "BLEND-2", "capacity": 2500, "used": False},
+                {"id": "R5", "shift": "Night", "lot": "MP-505", "sequence_order": 5, "mixer_id": "BLEND-1", "capacity": 2500, "min_grams": 1000, "max_grams": 1000},
+                {"id": "R6", "shift": "Night", "lot": "MP-506", "sequence_order": 6, "mixer_id": "BLEND-2", "capacity": 2500, "used": False},
             ],
             "shipments": [
                 {
@@ -263,6 +266,124 @@ SCENARIOS = [
                     "candidates": ["R5", "R6"],
                     "recipient": "Godavari Traders",
                     "address": "Panchavati, Nashik 422003",
+                    "account_type": "Shopkeeper",
+                },
+            ],
+        },
+    },
+    {
+        "id": "peanut-bar-b88",
+        "name": "4 · Peanut Masala Bar · Lot B88 (CIP & Rework)",
+        "subtitle": "6 runs · ₹16.8L stock · CIP carryover, rework loop & 2–3 staff parallel dispatch",
+        "description": (
+            "Flagship industrial scenario: 1 direct run used aflatoxin-flagged peanut lot B88 across "
+            "Mixer A (R1→R3→R5) and Mixer B (R2→R4→R6), with sequential CIP cleaning logs, an Afternoon→Night "
+            "trimmings rework edge (R3→R5), and ambiguous loading-dock dispatches. Showcases CIP carryover, parallel QA scheduling, MUS, and ₹ impact."
+        ),
+        "case": {
+            "scenario_id": "peanut-bar-b88",
+            "title": "Peanut Masala Bar · Lot B88",
+            "factory": "Pune Snack Works · Plant #4",
+            "ingredient": "Roasted peanut masala",
+            "lot": "B88",
+            "affected_count": 1,
+            "packet_value_inr": 120.0,
+            "retrieval_times": {
+                "shift": 12.0,
+                "mixer": 15.0,
+                "dispatch:D1": 4.0,
+                "dispatch:D2": 4.0,
+                "dispatch:D3": 4.0,
+                "dispatch:D4": 4.0,
+                "cip:cip_A_1_3": 5.0,
+                "cip:cip_B_2_4": 5.0,
+                "rework:rw_3_5": 6.0,
+            },
+            "record_labels": {
+                "shift": "Digital ERP Shift Log",
+                "mixer": "Raw Batch Mixer Binder",
+                "dispatch:D1": "Dock Gate Pass · D1 (Pune)",
+                "dispatch:D2": "Dock Gate Pass · D2 (Mumbai)",
+                "dispatch:D3": "Dock Gate Pass · D3 (Nashik)",
+                "dispatch:D4": "Dock Gate Pass · D4 (Aurangabad)",
+                "cip:cip_A_1_3": "CIP Sensor · Mixer A (R1→R3)",
+                "cip:cip_B_2_4": "CIP Sensor · Mixer B (R2→R4)",
+                "rework:rw_3_5": "Trimmings Rework Sheet (R3→R5)",
+            },
+            "runs": [
+                {"id": "R1", "shift": "Morning", "lot": "PB-801", "sequence_order": 1, "mixer_id": "Mixer A", "capacity": 2500, "packets_produced": 2500},
+                {"id": "R2", "shift": "Morning", "lot": "PB-802", "sequence_order": 2, "mixer_id": "Mixer B", "capacity": 2500, "packets_produced": 2500},
+                {"id": "R3", "shift": "Afternoon", "lot": "PB-803", "sequence_order": 3, "mixer_id": "Mixer A", "capacity": 2500, "packets_produced": 2500},
+                {"id": "R4", "shift": "Afternoon", "lot": "PB-804", "sequence_order": 4, "mixer_id": "Mixer B", "capacity": 2500, "packets_produced": 2500},
+                {"id": "R5", "shift": "Night", "lot": "PB-805", "sequence_order": 5, "mixer_id": "Mixer A", "capacity": 2500, "packets_produced": 2500},
+                {"id": "R6", "shift": "Night", "lot": "PB-806", "sequence_order": 6, "mixer_id": "Mixer B", "capacity": 2500, "packets_produced": 2000},
+            ],
+            "cip_edges": [
+                {"edge_id": "cip_A_1_3", "mixer_id": "Mixer A", "from_run_id": "R1", "to_run_id": "R3", "retrieval_time_min": 5.0, "label": "CIP Sensor · Mixer A (R1→R3)"},
+                {"edge_id": "cip_B_2_4", "mixer_id": "Mixer B", "from_run_id": "R2", "to_run_id": "R4", "retrieval_time_min": 5.0, "label": "CIP Sensor · Mixer B (R2→R4)"},
+            ],
+            "rework_edges": [
+                {"edge_id": "rw_3_5", "from_run_id": "R3", "to_run_id": "R5", "retrieval_time_min": 6.0, "label": "Trimmings Rework Log (R3→R5)"},
+            ],
+            "shipments": [
+                {
+                    "id": "D1",
+                    "destination": "Pune",
+                    "packets": 2500,
+                    "candidates": ["R1", "R2"],
+                    "recipient": "Deccan NutriMart",
+                    "address": "Shivajinagar, Pune 411005",
+                    "phone": "+91-20-25531122",
+                    "account_type": "Regional Distributor",
+                },
+                {
+                    "id": "D2",
+                    "destination": "Mumbai",
+                    "packets": 2500,
+                    "candidates": ["R1", "R2"],
+                    "recipient": "Western Grocers Hub",
+                    "address": "Andheri East, Mumbai 400069",
+                    "phone": "+91-22-26845500",
+                    "account_type": "Wholesale Hub",
+                },
+                {
+                    "id": "D3",
+                    "destination": "Nashik",
+                    "packets": 2000,
+                    "candidates": ["R3", "R4"],
+                    "recipient": "Sahyadri Retail Stores",
+                    "address": "College Road, Nashik 422005",
+                    "phone": "+91-253-2318890",
+                    "account_type": "Retail Chain",
+                },
+                {
+                    "id": "D4",
+                    "destination": "Aurangabad",
+                    "packets": 2500,
+                    "candidates": ["R3", "R4"],
+                    "recipient": "Marathwada Foods",
+                    "address": "Jalna Road, Aurangabad 431001",
+                    "phone": "+91-240-2337744",
+                    "account_type": "Distributor",
+                },
+                {
+                    "id": "D5",
+                    "destination": "Kolhapur",
+                    "packets": 2500,
+                    "candidates": ["R5"],
+                    "recipient": "Mahalaxmi Provision",
+                    "address": "Rajarampuri, Kolhapur 416008",
+                    "phone": "+91-231-2526611",
+                    "account_type": "Wholesale Hub",
+                },
+                {
+                    "id": "D6",
+                    "destination": "Solapur",
+                    "packets": 2000,
+                    "candidates": ["R6"],
+                    "recipient": "Siddheshwar Kirana",
+                    "address": "Navi Peth, Solapur 413007",
+                    "phone": "+91-217-2723344",
                     "account_type": "Shopkeeper",
                 },
             ],
