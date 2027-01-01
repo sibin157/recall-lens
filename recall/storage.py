@@ -22,6 +22,8 @@ class LocalStore:
                 id TEXT PRIMARY KEY, definition TEXT NOT NULL, events TEXT NOT NULL,
                 revision INTEGER NOT NULL, created_at TEXT NOT NULL
             )""")
+            if "owner" not in {col[1] for col in db.execute("PRAGMA table_info(cases)")}:
+                db.execute("ALTER TABLE cases ADD COLUMN owner TEXT")
 
     @contextmanager
     def connect(self):
@@ -30,25 +32,28 @@ class LocalStore:
 
     def create(self, owner, case_id, case):
         with self.connect() as db:
-            db.execute("INSERT INTO cases VALUES (?, ?, '[]', 0, ?)",
-                       (case_id, case.model_dump_json(), datetime.now(timezone.utc).isoformat()))
+            db.execute("INSERT INTO cases (id, definition, events, revision, created_at, owner) "
+                       "VALUES (?, ?, '[]', 0, ?, ?)",
+                       (case_id, case.model_dump_json(), datetime.now(timezone.utc).isoformat(), owner))
 
     def list_cases(self, owner):
         with self.connect() as db:
-            rows = db.execute("SELECT id, definition, revision, created_at FROM cases ORDER BY created_at DESC")
+            rows = db.execute("SELECT id, definition, revision, created_at FROM cases "
+                              "WHERE owner IS ? ORDER BY created_at DESC", (owner,))
             return [(row[0], Case.model_validate_json(row[1]), row[2], row[3]) for row in rows]
 
     def load(self, owner, case_id):
         with self.connect() as db:
-            row = db.execute("SELECT definition, events FROM cases WHERE id = ?", (case_id,)).fetchone()
+            row = db.execute("SELECT definition, events FROM cases WHERE id = ? AND owner IS ?",
+                             (case_id, owner)).fetchone()
         if row:
             return Case.model_validate_json(row[0]), json.loads(row[1])
 
     def append(self, owner, case_id, events):
         with self.connect() as db:
             updated = db.execute(
-                "UPDATE cases SET events = ?, revision = ? WHERE id = ? AND revision = ?",
-                (json.dumps(events), len(events), case_id, len(events) - 1),
+                "UPDATE cases SET events = ?, revision = ? WHERE id = ? AND revision = ? AND owner IS ?",
+                (json.dumps(events), len(events), case_id, len(events) - 1, owner),
             )
             if updated.rowcount != 1:
                 raise Conflict("This case changed. Reload it before submitting evidence.")

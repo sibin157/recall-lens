@@ -1884,6 +1884,10 @@ runAction(async () => {
     scenarios = loadedScenarios
   }
   auth = cfg.value.supabase
+  if (cfg.value.demo) {
+    byId("library-title").textContent = "Saved cases · Temporary demo"
+    document.querySelector("footer").prepend("Public demo. Use sample data only. Cases and batch links expire when the server restarts. ")
+  }
   if (auth) {
     accessToken = sessionStorage.getItem("recallToken")
     if (!accessToken) {

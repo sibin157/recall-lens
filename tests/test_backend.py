@@ -117,6 +117,22 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201)
         self.url = "/api/cases/" + response.json["id"]
 
+    def test_hosted_demo_isolates_cases_but_shares_batch_checks(self):
+        with patch.dict("os.environ", {"RECALL_DEMO": "1"}):
+            app = create_app(self.db)
+        first, second = app.test_client(), app.test_client()
+        case = first.post("/api/cases", json=example()).json
+        url = "/api/cases/" + case["id"]
+        self.assertEqual(first.get(url).status_code, 200)
+        self.assertEqual(second.get("/api/cases").json["cases"], [])
+        self.assertEqual(second.get(url).status_code, 404)
+        self.assertEqual(second.post("/api/reveal", json={
+            "case_id": case["id"], "revision": 0, "record": "mixer", "values": ["R1"]
+        }).status_code, 404)
+        check = "/api/check?code=" + case["share_code"]
+        self.assertEqual(second.get(check).status_code, 200)
+        self.assertEqual(self.client.get(self.url).status_code, 200)
+
     def test_conflict_and_stale_revision_preserve_scope(self):
         url = self.url + "/evidence"
         first = self.client.post(url, json={"revision": 0, "record": "shift", "values": ["AM"]})

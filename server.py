@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from dotenv import load_dotenv
-from flask import Flask, Request, Response, abort, g, request, send_from_directory
+from flask import Flask, Request, Response, abort, g, request, send_from_directory, session
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from pydantic import ValidationError
 from werkzeug.exceptions import HTTPException
@@ -180,6 +180,10 @@ def create_app(database=None, *, store=None, auth=None):
             store = LocalStore(Path(database or Path(app.instance_path) / "recall.sqlite3"))
     if isinstance(store, SupabaseStore) and not auth:
         raise ValueError("Supabase storage requires authenticated access")
+    hosted_demo = os.getenv("RECALL_DEMO") == "1" and not auth
+    if hosted_demo:
+        app.config.update(SECRET_KEY=secrets.token_hex(32), SESSION_COOKIE_SECURE=True,
+                          SESSION_COOKIE_SAMESITE="Lax")
 
     public_snapshots: dict[str, dict] = {}
     for sc in list_scenarios():
@@ -191,16 +195,25 @@ def create_app(database=None, *, store=None, auth=None):
         public_snapshots[sc["id"]] = snap
 
     def register_public_snapshot(share_code: str, case: Case, result: dict):
+        if hosted_demo and request.path in ("/api/analyze", "/api/reveal", "/api/notice"):
+            return
         snap = _build_public_snapshot(share_code, case, result)
         public_snapshots[share_code] = snap
-        if case.scenario_id:
+        if case.scenario_id and not hosted_demo:
             public_snapshots[case.scenario_id] = snap
         return snap
+
+    def case_owner():
+        if hosted_demo:
+            return session.setdefault("owner", uuid4().hex)
+        identity = auth.owner() if auth else None
+        # Local workspaces can require sign-in while retaining a shared case library.
+        return None if isinstance(store, LocalStore) else identity
 
     @app.before_request
     def identify_owner():
         if request.path.startswith("/api/cases"):
-            g.owner = auth.owner() if auth else None
+            g.owner = case_owner()
 
     @app.after_request
     def protect_responses(response):
@@ -209,7 +222,7 @@ def create_app(database=None, *, store=None, auth=None):
 
     @app.get("/api/config")
     def config():
-        return {"supabase": {"url": auth.url, "key": auth.key} if auth else None}
+        return {"supabase": {"url": auth.url, "key": auth.key} if auth else None, "demo": hosted_demo}
 
     @app.get("/api/scenarios")
     def scenarios():
@@ -273,7 +286,7 @@ def create_app(database=None, *, store=None, auth=None):
         if not code:
             abort(400, "Provide code or scenario query parameter")
         snap = public_snapshots.get(code)
-        if snap is None and not auth:
+        if snap is None and not auth and not hosted_demo:
             for case_id, case, _, _ in store.list_cases(None):
                 if _share_code_for_case_id(case_id) == code:
                     _, events = store.load(None, case_id)
@@ -475,7 +488,7 @@ def create_app(database=None, *, store=None, auth=None):
         if staff_count < 1 or staff_count > 3:
             abort(422, "staff_count must be between 1 and 3")
         if "case_id" in payload:
-            g.owner = auth.owner() if auth else None
+            g.owner = case_owner()
             entry = Evidence.model_validate({
                 "revision": payload.get("revision"),
                 "record": payload.get("record"),
